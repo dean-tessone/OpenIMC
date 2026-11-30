@@ -9,7 +9,7 @@ LLM-based phenotyping uses large language models to suggest cell type annotation
 Overview
 --------
 
-After clustering, identifying cell types (phenotyping) is a critical but time-consuming step. LLM-based phenotyping uses OpenAI's language models to analyze marker expression patterns and suggest likely cell types for each cluster.
+After clustering, identifying cell types (phenotyping) is a critical but time-consuming step. LLM-based phenotyping uses a large language model from the provider of your choice (OpenAI, Anthropic, Google Gemini, or any OpenAI-compatible endpoint) to analyze marker expression patterns and suggest likely cell types for each cluster.
 
 **How it works:**
 
@@ -32,82 +32,72 @@ After clustering, identifying cell types (phenotyping) is a critical but time-co
 
 **Key Features:**
 
-- **Multiple Model Options**: Choose from different models based on speed, accuracy, cost, and reasoning capability
+- **Provider and Model Choice**: Use OpenAI, Anthropic (Claude), Google Gemini, or an OpenAI-compatible endpoint, with any model your API key can access
+- **Provenance**: Every suggestion records the provider, model, effort level, prompts, and settings used to produce it
 - **Fine vs. Broad Mode**: Control the level of detail in phenotype suggestions
 - **Context-Aware**: Provide tissue/cancer type context for better suggestions
 - **Feature Selection**: Choose which features to use (markers, morphometrics, or both)
 - **Caching**: Results are cached to avoid redundant API calls
-- **Cost**: Approximately $0.10 (10 cents) per query
+- **Cost**: Billed by your provider per token; varies by model and effort level
 
-Model Selection
----------------
+Providers and Models
+--------------------
 
-OpenIMC supports multiple OpenAI models, each with different characteristics:
+OpenIMC does not ship a fixed model list. Models change every few months, so the dialog lists them live from the provider, and you can type any model ID by hand.
 
-**Available Models:**
+**Supported providers:**
 
-1. **gpt-5.1** (default): Latest model with reasoning capabilities
-   - **Speed**: Moderate (slower than smaller models)
-   - **Accuracy**: Highest
-   - **Cost**: Highest
-   - **Reasoning**: Yes (configurable: none, low, medium, high)
-   - **Use case**: Best for complex datasets requiring detailed analysis
+.. list-table::
+   :header-rows: 1
+   :widths: 25 30 45
 
-2. **gpt-5**: Standard GPT-5 model
-   - **Speed**: Moderate
-   - **Accuracy**: High
-   - **Cost**: High
-   - **Reasoning**: No
-   - **Use case**: Good balance of accuracy and speed
+   * - Provider
+     - API key
+     - Notes
+   * - OpenAI
+     - ``OPENAI_API_KEY``
+     - Uses the Responses API.
+   * - Anthropic (Claude)
+     - ``ANTHROPIC_API_KEY``
+     - Uses the Messages API.
+   * - Google Gemini
+     - ``GEMINI_API_KEY`` or ``GOOGLE_API_KEY``
+     - Uses the Gemini API (``google-genai`` package).
+   * - OpenAI-compatible endpoint
+     - Optional
+     - Any server that implements the OpenAI Chat Completions API at a custom base URL, such as an institutional gateway, vLLM, Ollama, LM Studio, or LiteLLM. Useful where external APIs are restricted or for self-hosted models.
 
-3. **gpt-5-mini**: Smaller, faster version
-   - **Speed**: Fast
-   - **Accuracy**: Good
-   - **Cost**: Moderate
-   - **Reasoning**: No
-   - **Use case**: Faster suggestions with good accuracy
+You can type the API key into the dialog, or leave it blank to use the environment variable listed above. OpenIMC never saves API keys. It remembers only the provider, the last model and effort level for each provider, and the base URL.
 
-4. **gpt-5-nano**: Smallest, fastest version
-   - **Speed**: Very fast
-   - **Accuracy**: Moderate
-   - **Cost**: Low
-   - **Reasoning**: No
-   - **Use case**: Quick suggestions for simple datasets
+**Choosing a model:**
 
-5. **gpt-4.1**: Previous generation model
-   - **Speed**: Moderate
-   - **Accuracy**: High
-   - **Cost**: High
-   - **Reasoning**: No
-   - **Use case**: Alternative to GPT-5 if needed
+1. Select the provider.
+2. Enter the API key (or rely on the environment variable).
+3. Click **Refresh models**. OpenIMC asks the provider for the models available to your key and fills the model list.
+4. Pick a model, or type a model ID that is not listed (for example, a model released after your list was refreshed, or a fine-tuned model).
 
-**Reasoning Level (gpt-5.1 only):**
+For OpenAI, models that cannot generate text (embeddings, speech, image and moderation models) are hidden from the list. They can still be typed by hand.
 
-When using gpt-5.1, you can configure the reasoning effort:
+**Effort level:**
 
-- **none** (default): No additional reasoning, fastest
-- **low**: Minimal reasoning, slightly slower
-- **medium**: Moderate reasoning, slower but more thorough
-- **high**: Maximum reasoning, slowest but most thorough
+Many models let you trade speed and cost for more reasoning. Providers call this effort, reasoning effort, or thinking level. The **Effort level** list always starts with **Provider default**, which sends no setting and uses the model's own default.
 
-**Model Selection Guidelines:**
+Where the levels come from depends on the provider:
 
-- **For speed**: Use ``gpt-5-nano`` or ``gpt-5-mini``
-- **For accuracy**: Use ``gpt-5.1`` with medium/high reasoning
-- **For cost efficiency**: Use ``gpt-5-nano`` or ``gpt-5-mini``
-- **For complex datasets**: Use ``gpt-5.1`` with reasoning enabled
-- **For simple datasets**: Use ``gpt-5-mini`` or ``gpt-5-nano``
+- **Anthropic** reports the effort levels each model supports, so the list shows exactly the levels that model accepts. If the model has no effort setting, only **Provider default** is offered.
+- **OpenAI**, **Google Gemini**, and **OpenAI-compatible endpoints** do not report per-model levels. The list shows the levels defined by the installed provider package (``openai`` or ``google-genai``), so new levels appear when the package is upgraded. A level that the chosen model does not support returns an error from the provider, which is shown for each cluster.
+
+The note under the list says which of these applies. You can also type a level that is not listed.
+
+Higher effort generally gives more careful answers, but it is slower and uses more output tokens, which increases cost.
+
+To call the same providers from a script or notebook, see :doc:`api_llm`.
 
 **Cost Considerations:**
 
-- Models are charged per token (input + output)
-- Larger models (gpt-5.1, gpt-5) cost more per token
-- Reasoning increases cost and time
-- **Estimated cost per query**: Approximately $0.10 (10 cents) per cluster
-  - Cost varies by model, reasoning level, and number of markers
-  - Smaller models (gpt-5-nano, gpt-5-mini) may cost less
-  - Larger models with reasoning may cost more
-- Monitor your OpenAI account usage to avoid unexpected charges
+- Providers charge per token (input + output); higher effort levels use more output tokens
+- Cost varies by provider, model, effort level, number of clusters, and Top-K values
+- Monitor usage in your provider's account dashboard to avoid unexpected charges
 
 Inputs
 ------
@@ -237,6 +227,40 @@ The LLM returns structured JSON with phenotype suggestions for each cluster:
 - Rationale is shown below each option
 - You can select any of the 3 options or manually edit
 
+Provenance and Reproducibility
+------------------------------
+
+Each cluster's result includes a ``provenance`` object, so annotations can be reported in a methods section and reproduced. It is kept with cached results, saved in project state, and included when you click **Export LLM Results**:
+
+.. code-block:: json
+
+   "provenance": {
+     "timestamp_utc": "2026-11-30T18:02:11+00:00",
+     "openimc_version": "1.1.3",
+     "provider": "anthropic",
+     "provider_label": "Anthropic (Claude)",
+     "provider_sdk": "anthropic",
+     "provider_sdk_version": "2.14.0",
+     "base_url": null,
+     "model_requested": "claude-opus-5-5",
+     "model_reported": "claude-opus-5-5",
+     "effort": "high",
+     "system_prompt_mode": "Fine cell types (detailed)",
+     "system_prompt": "You are assisting with IMC cell type suggestions. ...",
+     "user_prompt": "{\"context\": \"human colorectal cancer\", ...}",
+     "feature_mode": "Both",
+     "top_k_intensity": 5,
+     "top_k_morphometric": 5,
+     "context_entered": "human colorectal cancer",
+     "context_sent": "human colorectal cancer",
+     "normalization": "arcsinh",
+     "response_id": "msg_...",
+     "stop_reason": "end_turn",
+     "usage": {"input_tokens": 1830, "output_tokens": 412}
+   }
+
+``model_requested`` is the model ID you selected; ``model_reported`` is the exact model version the provider says answered, which can differ when you select an alias. ``effort`` is ``null`` when **Provider default** was used. ``user_prompt`` is the exact marker statistics sent for that cluster. Results produced by OpenIMC versions before provider support have no ``provenance`` object.
+
 Fine vs. Broad Mode
 -------------------
 
@@ -303,13 +327,14 @@ Using LLM-Based Phenotyping in the GUI
    - This opens the LLM phenotyping dialog
 
 4. **Configure LLM Settings**:
-   - **OpenAI API Key**: Enter your OpenAI API key (required)
-   
-     - Get an API key from https://openai.com/
-     - Key is masked for security
+
+   - **Provider**: OpenAI, Anthropic (Claude), Google Gemini, or OpenAI-compatible endpoint
+   - **Base URL**: Only for OpenAI-compatible endpoints (e.g., ``https://llm.example.edu/v1``)
+   - **API key**: Enter the provider's API key, or leave blank to use the environment variable
+     (see `Providers and Models`_). The key is masked and is never saved.
    - **Cohort/tissue context**: Enter optional context (e.g., "human colorectal cancer")
-   - **Model**: Select model (default: gpt-5.1)
-   - **Reasoning level**: Select reasoning level if using gpt-5.1 (default: none)
+   - **Model**: Click **Refresh models** and pick a model, or type any model ID
+   - **Effort level**: **Provider default**, or a level the model supports
    - **System prompt**: Choose "Fine cell types" or "Broad cell types"
    - **Feature mode**: Choose "Markers only", "Morphometrics only", or "Both"
    - **Top-K intensity**: Number of top markers to include (default: 5)
@@ -365,7 +390,7 @@ Important Warnings and Limitations
    - **Estimated cost**: Approximately $0.10 (10 cents)  query
    - Models are charged per token (input + output)
    - Larger models and reasoning increase costs
-   - Monitor your OpenAI account usage
+   - Monitor usage in your provider's account dashboard
    - Consider using smaller models for initial exploration
 
 4. **Data Quality Dependency**: Suggestions depend on data quality
@@ -400,7 +425,7 @@ Important Warnings and Limitations
 
 **When NOT to Use LLM Phenotyping:**
 
-- If you don't have an OpenAI API key
+- If you don't have an API key for a supported provider or access to an OpenAI-compatible endpoint
 - If you need definitive, publication-ready annotations immediately
 - If your dataset has very novel or rare cell types
 - If cost is a major concern and you have many clusters
@@ -409,9 +434,9 @@ Tips and Best Practices
 ------------------------
 
 1. **Model Selection**:
-   - Start with ``gpt-5-mini`` for quick exploration
-   - Use ``gpt-5.1`` with reasoning for complex datasets
-   - Use ``gpt-5-nano`` for cost-sensitive workflows
+   - Start with a smaller, faster model at the provider's default effort for quick exploration
+   - Use a larger model or a higher effort level for complex datasets
+   - Record the model ID you used; the provenance saved with each result does this automatically
 
 2. **Mode Selection**:
    - Use **Broad mode** for initial exploration
@@ -438,7 +463,7 @@ Tips and Best Practices
    - **Estimated cost**: ~$0.10 per query
    - Use smaller models for initial exploration (may reduce cost)
    - Cache results to avoid redundant API calls
-   - Monitor your OpenAI account usage
+   - Monitor usage in your provider's account dashboard
 
 7. **Iterative Refinement**:
    - Start with broad suggestions
@@ -458,7 +483,7 @@ Example Workflow
 1. **Initial Exploration**:
    - Run clustering
    - Open LLM phenotyping dialog
-   - Select ``gpt-5-mini`` model
+   - Select a fast, low-cost model
    - Choose "Broad cell types" mode
    - Provide tissue context
    - Run suggestions
@@ -473,7 +498,7 @@ Example Workflow
    - Apply broad suggestions
    - Manually refine uncertain clusters
    - Re-run with "Fine cell types" mode for specific clusters
-   - Use ``gpt-5.1`` with reasoning for difficult cases
+   - Use a larger model or higher effort level for difficult cases
 
 4. **Final Annotation**:
    - Combine LLM suggestions with manual annotations
@@ -486,42 +511,49 @@ Troubleshooting
 **Common Issues:**
 
 1. **"API Key Required" Error**:
-   - Ensure you've entered a valid OpenAI API key
-   - Check that the key starts with "sk-"
-   - Verify your account has credits
+   - Enter an API key for the selected provider, or set its environment variable
+   - Check that the key belongs to the selected provider
+   - Verify your account has credits or quota
 
 2. **"No Clusters" Error**:
    - Run clustering first before using LLM phenotyping
    - Ensure clusters are available in the clustering dialog
 
 3. **Poor Suggestions**:
-   - Try a different model (e.g., gpt-5.1 with reasoning)
+   - Try a different model or a higher effort level
    - Switch between fine and broad mode
    - Provide more context
    - Check that clustering quality is good
    - Verify marker panel is appropriate
 
 4. **High Costs**:
-   - Use smaller models (gpt-5-nano, gpt-5-mini)
-   - Disable reasoning for gpt-5.1
+   - Use smaller models
+   - Use a lower effort level or **Provider default**
    - Reduce Top-K values
    - Cache results to avoid redundant calls
 
 5. **Slow Performance**:
-   - Use faster models (gpt-5-nano, gpt-5-mini)
-   - Disable reasoning
+   - Use faster models
+   - Use a lower effort level
    - Process clusters in batches
    - Check internet connection
 
-6. **Invalid JSON Errors**:
+6. **"Could not list models"**:
+   - Check the API key and, for OpenAI-compatible endpoints, the base URL (it usually ends in ``/v1``)
+   - You can still type a model ID by hand and run suggestions
+
+7. **Effort level errors**:
+   - The model does not support the selected level. Choose **Provider default** or another level
+
+8. **Invalid JSON Errors**:
    - The system automatically retries with repair instructions
    - If persistent, try a different model
    - Check that your API key has access to the selected model
 
 **Getting Help:**
 
-- Check OpenAI API status if experiencing connection issues
+- Check your provider's status page if experiencing connection issues
 - Verify your API key permissions
-- Review OpenAI documentation for model availability
+- Click **Refresh models** to see which models your key can access
 - Check OpenIMC documentation for updates
 

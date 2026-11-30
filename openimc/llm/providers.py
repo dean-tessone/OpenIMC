@@ -1,0 +1,707 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""LLM provider adapters for OpenAI, Anthropic, Google Gemini and
+OpenAI-compatible endpoints.
+
+The adapters deliberately avoid hard-coded model or effort lists:
+
+* Model IDs are listed live from each provider's models endpoint. Users may
+  also type any model ID by hand.
+* Effort levels come from the provider when it reports them per model
+  (Anthropic's Models API). Otherwise they are read from the installed SDK's
+  type definitions (OpenAI ``ReasoningEffort``, Gemini ``ThinkingLevel``), so
+  new levels appear when the SDK is upgraded.
+
+SDKs are imported lazily so this module can be imported without them.
+"""
+
+from __future__ import annotations
+
+import typing
+from dataclasses import dataclass, field
+from importlib import metadata
+from typing import Any, Dict, List, Optional
+
+#: Effort value meaning "send no effort setting; use the provider's default".
+EFFORT_DEFAULT = ""
+
+# Only used to *order* levels for display. Availability always comes from the
+# provider or the SDK; unknown levels are appended after the known ones.
+_EFFORT_DISPLAY_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+# Substrings of OpenAI model IDs that are not text-generation models. Listing
+# is best-effort; any model ID can still be typed by hand.
+_OPENAI_NON_TEXT_MARKERS = (
+    "embedding",
+    "moderation",
+    "whisper",
+    "tts",
+    "transcribe",
+    "dall-e",
+    "image",
+    "audio",
+    "realtime",
+    "sora",
+    "babbage",
+    "davinci",
+)
+
+DEFAULT_TIMEOUT_SECONDS = 300.0
+DEFAULT_MAX_OUTPUT_TOKENS = 16000
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    key: str
+    label: str
+    package: str
+    env_vars: tuple
+    api_key_required: bool = True
+    uses_base_url: bool = False
+    api_key_hint: str = ""
+
+
+#: Supported providers, keyed by the name passed to :func:`create_provider`.
+PROVIDERS: Dict[str, ProviderSpec] = {
+    "openai": ProviderSpec(
+        key="openai",
+        label="OpenAI",
+        package="openai",
+        env_vars=("OPENAI_API_KEY",),
+        api_key_hint="sk-...",
+    ),
+    "anthropic": ProviderSpec(
+        key="anthropic",
+        label="Anthropic (Claude)",
+        package="anthropic",
+        env_vars=("ANTHROPIC_API_KEY",),
+        api_key_hint="sk-ant-...",
+    ),
+    "gemini": ProviderSpec(
+        key="gemini",
+        label="Google Gemini",
+        package="google-genai",
+        env_vars=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        api_key_hint="AIza...",
+    ),
+    "openai_compatible": ProviderSpec(
+        key="openai_compatible",
+        label="OpenAI-compatible endpoint (custom base URL)",
+        package="openai",
+        env_vars=(),
+        api_key_required=False,
+        uses_base_url=True,
+        api_key_hint="optional",
+    ),
+}
+
+
+@dataclass
+class ModelInfo:
+    id: str
+    display_name: str = ""
+    #: Effort levels the provider reports for this model. ``None`` means the
+    #: provider does not report them (see ``supports_effort``).
+    effort_levels: Optional[List[str]] = None
+    #: True/False when the provider reports effort/thinking support, else None.
+    supports_effort: Optional[bool] = None
+    details: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def label(self) -> str:
+        if self.display_name and self.display_name != self.id:
+            return f"{self.id}  ({self.display_name})"
+        return self.id
+
+
+@dataclass
+class LLMRequest:
+    model: str
+    system_prompt: str
+    user_prompt: str
+    effort: str = EFFORT_DEFAULT
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+
+
+@dataclass
+class LLMResponse:
+    text: str
+    provider: str
+    model_requested: str
+    model_reported: str = ""
+    response_id: str = ""
+    stop_reason: str = ""
+    usage: Dict[str, Any] = field(default_factory=dict)
+
+
+class LLMProviderError(Exception):
+    """A provider call failed. ``category`` is one of: auth, rate_limit,
+    connection, model, refusal, incomplete, dependency, other."""
+
+    def __init__(self, message: str, category: str = "other", retryable: bool = False):
+        super().__init__(message)
+        self.category = category
+        self.retryable = retryable
+
+
+def sort_effort_levels(levels) -> List[str]:
+    order = {name: i for i, name in enumerate(_EFFORT_DISPLAY_ORDER)}
+    unique = list(dict.fromkeys(str(level) for level in levels if level))
+    return sorted(unique, key=lambda name: (order.get(name, len(order)), unique.index(name)))
+
+
+def sdk_version(package: str) -> str:
+    """Installed version of a distribution, or an empty string."""
+    try:
+        return metadata.version(package)
+    except metadata.PackageNotFoundError:
+        return ""
+
+
+def _import_error(spec: ProviderSpec, exc: Exception) -> LLMProviderError:
+    return LLMProviderError(
+        f"The '{spec.package}' Python package is required for {spec.label}. "
+        f"Install it with: pip install {spec.package}  ({exc})",
+        category="dependency",
+    )
+
+
+def _usage_dict(usage: Any) -> Dict[str, Any]:
+    if usage is None:
+        return {}
+    for attr in ("model_dump", "to_dict"):
+        fn = getattr(usage, attr, None)
+        if callable(fn):
+            try:
+                data = fn()
+                return {k: v for k, v in data.items() if isinstance(v, (int, float)) and v is not None}
+            except Exception:
+                pass
+    return {}
+
+
+class BaseProvider:
+    """Common interface for all providers. Create instances with
+    :func:`create_provider`."""
+
+    spec: ProviderSpec
+
+    def __init__(self, api_key: str = "", base_url: str = "", timeout: float = DEFAULT_TIMEOUT_SECONDS):
+        self.api_key = (api_key or "").strip()
+        self.base_url = (base_url or "").strip()
+        self.timeout = timeout
+        self._client = None
+        self._model_cache: Dict[str, ModelInfo] = {}
+
+    @property
+    def key(self) -> str:
+        return self.spec.key
+
+    def list_models(self) -> List[ModelInfo]:
+        """List the models available to this API key, sorted by ID."""
+        models = self._list_models()
+        self._model_cache.update({m.id: m for m in models})
+        return sorted(models, key=lambda m: m.id)
+
+    def fallback_effort_levels(self) -> List[str]:
+        """Effort levels known to the installed SDK, for models whose provider
+        does not report them."""
+        return []
+
+    def effort_levels_for(self, model_id: str) -> List[str]:
+        """Effort levels to offer for ``model_id``: the provider-reported
+        levels when known, otherwise :meth:`fallback_effort_levels`."""
+        info = self._model_cache.get(model_id)
+        if info is not None and info.effort_levels is not None:
+            return list(info.effort_levels)
+        if info is not None and info.supports_effort is False:
+            return []
+        return self.fallback_effort_levels()
+
+    def effort_levels_reported(self, model_id: str) -> bool:
+        """True when the provider reported this model's effort levels."""
+        info = self._model_cache.get(model_id)
+        return info is not None and info.effort_levels is not None
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        """Send one request. Raises :class:`LLMProviderError` on failure."""
+        raise NotImplementedError
+
+    def _list_models(self) -> List[ModelInfo]:
+        raise NotImplementedError
+
+
+# --------------------------------------------------------------------------- #
+# OpenAI (Responses API) and OpenAI-compatible endpoints (Chat Completions)
+# --------------------------------------------------------------------------- #
+
+
+def _translate_openai_error(exc: Exception, label: str) -> LLMProviderError:
+    import openai
+
+    if isinstance(exc, openai.AuthenticationError):
+        return LLMProviderError(f"{label} authentication failed: {exc}. Check the API key.", "auth")
+    if isinstance(exc, openai.PermissionDeniedError):
+        return LLMProviderError(f"{label} denied access: {exc}", "auth")
+    if isinstance(exc, openai.NotFoundError):
+        return LLMProviderError(f"{label} model or endpoint not found: {exc}", "model")
+    if isinstance(exc, openai.RateLimitError):
+        return LLMProviderError(f"{label} rate limit or quota exceeded: {exc}", "rate_limit", retryable=True)
+    if isinstance(exc, openai.BadRequestError):
+        return LLMProviderError(f"{label} rejected the request: {exc}", "model")
+    if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError)):
+        return LLMProviderError(f"Could not reach {label}: {exc}", "connection", retryable=True)
+    if isinstance(exc, openai.APIStatusError):
+        return LLMProviderError(f"{label} error ({exc.status_code}): {exc}", "other", retryable=exc.status_code >= 500)
+    return LLMProviderError(f"{label} error: {exc}")
+
+
+class OpenAIProvider(BaseProvider):
+    spec = PROVIDERS["openai"]
+
+    def _get_client(self):
+        if self._client is None:
+            try:
+                import openai
+            except ImportError as exc:  # pragma: no cover - dependency is required
+                raise _import_error(self.spec, exc)
+            kwargs: Dict[str, Any] = {"timeout": self.timeout}
+            if self.api_key:
+                kwargs["api_key"] = self.api_key
+            if self.base_url:
+                kwargs["base_url"] = self.base_url
+            try:
+                self._client = openai.OpenAI(**kwargs)
+            except openai.OpenAIError as exc:
+                raise LLMProviderError(f"{self.spec.label}: {exc}", "auth")
+        return self._client
+
+    def fallback_effort_levels(self) -> List[str]:
+        try:
+            from openai.types.shared import ReasoningEffort
+        except Exception:
+            return []
+        values: List[str] = []
+        for arg in typing.get_args(ReasoningEffort):
+            values.extend(a for a in typing.get_args(arg) if isinstance(a, str))
+            if isinstance(arg, str):
+                values.append(arg)
+        return sort_effort_levels(values)
+
+    def _filter_model(self, model_id: str) -> bool:
+        lowered = model_id.lower()
+        return not any(marker in lowered for marker in _OPENAI_NON_TEXT_MARKERS)
+
+    def _list_models(self) -> List[ModelInfo]:
+        client = self._get_client()
+        try:
+            models = list(client.models.list())
+        except Exception as exc:
+            raise _translate_openai_error(exc, self.spec.label)
+        result = []
+        for m in models:
+            model_id = getattr(m, "id", "")
+            if model_id and self._filter_model(model_id):
+                result.append(ModelInfo(id=model_id, details={"owned_by": getattr(m, "owned_by", "")}))
+        return result
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        client = self._get_client()
+        kwargs: Dict[str, Any] = {
+            "model": request.model,
+            "instructions": request.system_prompt,
+            "input": request.user_prompt,
+            "max_output_tokens": request.max_output_tokens,
+        }
+        if request.effort:
+            kwargs["reasoning"] = {"effort": request.effort}
+        try:
+            resp = client.responses.create(**kwargs)
+        except Exception as exc:
+            raise _translate_openai_error(exc, self.spec.label)
+        status = getattr(resp, "status", "") or ""
+        text = getattr(resp, "output_text", "") or ""
+        if status == "incomplete" and not text:
+            reason = getattr(getattr(resp, "incomplete_details", None), "reason", "") or "unknown"
+            raise LLMProviderError(
+                f"{self.spec.label} returned an incomplete response ({reason}). "
+                "Try a lower effort level.",
+                "incomplete",
+            )
+        return LLMResponse(
+            text=text,
+            provider=self.key,
+            model_requested=request.model,
+            model_reported=getattr(resp, "model", "") or "",
+            response_id=getattr(resp, "id", "") or "",
+            stop_reason=status,
+            usage=_usage_dict(getattr(resp, "usage", None)),
+        )
+
+
+class OpenAICompatibleProvider(OpenAIProvider):
+    """Any server that implements the OpenAI Chat Completions API (institutional
+    gateways, vLLM, Ollama, LM Studio, LiteLLM, OpenRouter, ...)."""
+
+    spec = PROVIDERS["openai_compatible"]
+
+    def _get_client(self):
+        if not self.base_url:
+            raise LLMProviderError("Enter the base URL of the OpenAI-compatible endpoint.", "model")
+        if self._client is None:
+            try:
+                import openai
+            except ImportError as exc:  # pragma: no cover
+                raise _import_error(self.spec, exc)
+            # Local servers often need no key, but the SDK requires a value.
+            self._client = openai.OpenAI(
+                api_key=self.api_key or "not-needed",
+                base_url=self.base_url,
+                timeout=self.timeout,
+            )
+        return self._client
+
+    def _filter_model(self, model_id: str) -> bool:
+        return True
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        client = self._get_client()
+        kwargs: Dict[str, Any] = {
+            "model": request.model,
+            "messages": [
+                {"role": "system", "content": request.system_prompt},
+                {"role": "user", "content": request.user_prompt},
+            ],
+            "max_tokens": request.max_output_tokens,
+        }
+        if request.effort:
+            kwargs["reasoning_effort"] = request.effort
+        try:
+            resp = client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            raise _translate_openai_error(exc, self.spec.label)
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            raise LLMProviderError(f"{self.spec.label} returned no choices.", "other")
+        choice = choices[0]
+        text = getattr(getattr(choice, "message", None), "content", "") or ""
+        return LLMResponse(
+            text=text,
+            provider=self.key,
+            model_requested=request.model,
+            model_reported=getattr(resp, "model", "") or "",
+            response_id=getattr(resp, "id", "") or "",
+            stop_reason=getattr(choice, "finish_reason", "") or "",
+            usage=_usage_dict(getattr(resp, "usage", None)),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Anthropic (Claude)
+# --------------------------------------------------------------------------- #
+
+
+def _capability_supported(node: Any) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, dict):
+        return bool(node.get("supported"))
+    return bool(getattr(node, "supported", False))
+
+
+def _as_dict(obj: Any) -> Dict[str, Any]:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    for attr in ("model_dump", "to_dict"):
+        fn = getattr(obj, attr, None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                pass
+    return {}
+
+
+def _anthropic_model_info(m: Any) -> ModelInfo:
+    caps = _as_dict(getattr(m, "capabilities", None))
+    effort_levels: Optional[List[str]] = None
+    supports_effort: Optional[bool] = None
+    adaptive = False
+    if caps:
+        effort = caps.get("effort") or {}
+        supports_effort = bool(effort.get("supported"))
+        effort_levels = sort_effort_levels(
+            name for name, node in effort.items() if name != "supported" and _capability_supported(node)
+        ) if supports_effort else []
+        thinking = caps.get("thinking") or {}
+        adaptive = _capability_supported((thinking.get("types") or {}).get("adaptive"))
+    return ModelInfo(
+        id=getattr(m, "id", ""),
+        display_name=getattr(m, "display_name", "") or "",
+        effort_levels=effort_levels,
+        supports_effort=supports_effort,
+        details={
+            "adaptive_thinking": adaptive,
+            "lifecycle": getattr(m, "lifecycle", None),
+            "max_tokens": getattr(m, "max_tokens", None),
+        },
+    )
+
+
+def _translate_anthropic_error(exc: Exception, label: str) -> LLMProviderError:
+    import anthropic
+
+    if isinstance(exc, anthropic.AuthenticationError):
+        return LLMProviderError(f"{label} authentication failed: {exc}. Check the API key.", "auth")
+    if isinstance(exc, anthropic.PermissionDeniedError):
+        return LLMProviderError(f"{label} denied access: {exc}", "auth")
+    if isinstance(exc, anthropic.NotFoundError):
+        return LLMProviderError(f"{label} model not found: {exc}", "model")
+    if isinstance(exc, anthropic.RateLimitError):
+        return LLMProviderError(f"{label} rate limit exceeded: {exc}", "rate_limit", retryable=True)
+    if isinstance(exc, anthropic.BadRequestError):
+        return LLMProviderError(f"{label} rejected the request: {exc}", "model")
+    if isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError)):
+        return LLMProviderError(f"Could not reach {label}: {exc}", "connection", retryable=True)
+    if isinstance(exc, anthropic.APIStatusError):
+        return LLMProviderError(f"{label} error ({exc.status_code}): {exc}", "other", retryable=exc.status_code >= 500)
+    return LLMProviderError(f"{label} error: {exc}")
+
+
+class AnthropicProvider(BaseProvider):
+    spec = PROVIDERS["anthropic"]
+
+    def _get_client(self):
+        if self._client is None:
+            try:
+                import anthropic
+            except ImportError as exc:
+                raise _import_error(self.spec, exc)
+            kwargs: Dict[str, Any] = {"timeout": self.timeout}
+            if self.api_key:
+                kwargs["api_key"] = self.api_key
+            try:
+                self._client = anthropic.Anthropic(**kwargs)
+            except anthropic.AnthropicError as exc:
+                raise LLMProviderError(f"{self.spec.label}: {exc}", "auth")
+        return self._client
+
+    def _list_models(self) -> List[ModelInfo]:
+        client = self._get_client()
+        try:
+            models = list(client.models.list())
+        except Exception as exc:
+            raise _translate_anthropic_error(exc, self.spec.label)
+        return [
+            info for info in (_anthropic_model_info(m) for m in models)
+            if info.id and info.details.get("lifecycle") != "retired"
+        ]
+
+    def _model_info(self, model_id: str) -> Optional[ModelInfo]:
+        info = self._model_cache.get(model_id)
+        if info is None:
+            try:
+                info = _anthropic_model_info(self._get_client().models.retrieve(model_id))
+                self._model_cache[model_id] = info
+            except Exception:
+                return None
+        return info
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        client = self._get_client()
+        kwargs: Dict[str, Any] = {
+            "model": request.model,
+            "max_tokens": request.max_output_tokens,
+            "system": request.system_prompt,
+            "messages": [{"role": "user", "content": request.user_prompt}],
+        }
+        info = self._model_info(request.model)
+        if info is not None and info.details.get("max_tokens"):
+            kwargs["max_tokens"] = min(request.max_output_tokens, int(info.details["max_tokens"]))
+        if request.effort:
+            kwargs["output_config"] = {"effort": request.effort}
+            # Some models run without thinking unless it is requested; adaptive
+            # thinking lets the effort level govern reasoning depth.
+            if info is not None and info.details.get("adaptive_thinking"):
+                kwargs["thinking"] = {"type": "adaptive"}
+        try:
+            resp = client.messages.create(**kwargs)
+        except Exception as exc:
+            raise _translate_anthropic_error(exc, self.spec.label)
+        stop_reason = getattr(resp, "stop_reason", "") or ""
+        if stop_reason == "refusal":
+            details = getattr(resp, "stop_details", None)
+            category = getattr(details, "category", None) if details is not None else None
+            raise LLMProviderError(
+                f"{self.spec.label} declined the request"
+                + (f" (category: {category})" if category else "")
+                + ". Try a different model.",
+                "refusal",
+            )
+        text = "".join(
+            getattr(block, "text", "") for block in (getattr(resp, "content", None) or [])
+            if getattr(block, "type", "") == "text"
+        )
+        if stop_reason == "max_tokens" and not text:
+            raise LLMProviderError(
+                f"{self.spec.label} ran out of output tokens before answering. Try a lower effort level.",
+                "incomplete",
+            )
+        return LLMResponse(
+            text=text,
+            provider=self.key,
+            model_requested=request.model,
+            model_reported=getattr(resp, "model", "") or "",
+            response_id=getattr(resp, "id", "") or "",
+            stop_reason=stop_reason,
+            usage=_usage_dict(getattr(resp, "usage", None)),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Google Gemini
+# --------------------------------------------------------------------------- #
+
+
+def _translate_gemini_error(exc: Exception, label: str) -> LLMProviderError:
+    try:
+        from google.genai import errors
+    except ImportError:  # pragma: no cover
+        errors = None
+    code = getattr(exc, "code", None)
+    if errors is not None and isinstance(exc, errors.APIError) and isinstance(code, int):
+        if code in (401, 403):
+            return LLMProviderError(f"{label} authentication failed: {exc}. Check the API key.", "auth")
+        if code == 404:
+            return LLMProviderError(f"{label} model not found: {exc}", "model")
+        if code == 429:
+            return LLMProviderError(f"{label} rate limit or quota exceeded: {exc}", "rate_limit", retryable=True)
+        if code == 400:
+            return LLMProviderError(f"{label} rejected the request: {exc}", "model")
+        return LLMProviderError(f"{label} error ({code}): {exc}", "other", retryable=code >= 500)
+    text = str(exc).lower()
+    if "timed out" in text or "timeout" in text or "connect" in text:
+        return LLMProviderError(f"Could not reach {label}: {exc}", "connection", retryable=True)
+    return LLMProviderError(f"{label} error: {exc}")
+
+
+class GeminiProvider(BaseProvider):
+    spec = PROVIDERS["gemini"]
+
+    def _get_client(self):
+        if self._client is None:
+            try:
+                from google import genai
+                from google.genai import types
+            except ImportError as exc:
+                raise _import_error(self.spec, exc)
+            kwargs: Dict[str, Any] = {
+                "http_options": types.HttpOptions(timeout=int(self.timeout * 1000)),
+            }
+            if self.api_key:
+                kwargs["api_key"] = self.api_key
+            try:
+                self._client = genai.Client(**kwargs)
+            except Exception as exc:
+                raise LLMProviderError(f"{self.spec.label}: {exc}", "auth")
+        return self._client
+
+    def fallback_effort_levels(self) -> List[str]:
+        try:
+            from google.genai import types
+        except ImportError:
+            return []
+        return sort_effort_levels(
+            member.value.lower()
+            for member in types.ThinkingLevel
+            if member.name != "THINKING_LEVEL_UNSPECIFIED"
+        )
+
+    def _list_models(self) -> List[ModelInfo]:
+        client = self._get_client()
+        try:
+            models = list(client.models.list())
+        except Exception as exc:
+            raise _translate_gemini_error(exc, self.spec.label)
+        result = []
+        for m in models:
+            actions = getattr(m, "supported_actions", None) or []
+            if actions and "generateContent" not in actions:
+                continue
+            name = getattr(m, "name", "") or ""
+            model_id = name[len("models/"):] if name.startswith("models/") else name
+            if not model_id:
+                continue
+            thinking = getattr(m, "thinking", None)
+            result.append(ModelInfo(
+                id=model_id,
+                display_name=getattr(m, "display_name", "") or "",
+                effort_levels=None,
+                supports_effort=thinking if isinstance(thinking, bool) else None,
+            ))
+        return result
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        from google.genai import types
+
+        client = self._get_client()
+        config_kwargs: Dict[str, Any] = {
+            "system_instruction": request.system_prompt,
+            "max_output_tokens": request.max_output_tokens,
+            "response_mime_type": "application/json",
+        }
+        if request.effort:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=request.effort)
+        try:
+            resp = client.models.generate_content(
+                model=request.model,
+                contents=request.user_prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            raise _translate_gemini_error(exc, self.spec.label)
+        feedback = getattr(resp, "prompt_feedback", None)
+        block_reason = getattr(feedback, "block_reason", None) if feedback is not None else None
+        if block_reason:
+            raise LLMProviderError(f"{self.spec.label} blocked the request ({block_reason}).", "refusal")
+        candidates = getattr(resp, "candidates", None) or []
+        finish = getattr(candidates[0], "finish_reason", "") if candidates else ""
+        finish = str(getattr(finish, "value", finish) or "")
+        try:
+            text = resp.text or ""
+        except Exception:
+            text = ""
+        if not text and finish == "MAX_TOKENS":
+            raise LLMProviderError(
+                f"{self.spec.label} ran out of output tokens before answering. Try a lower thinking level.",
+                "incomplete",
+            )
+        return LLMResponse(
+            text=text,
+            provider=self.key,
+            model_requested=request.model,
+            model_reported=getattr(resp, "model_version", "") or "",
+            response_id=getattr(resp, "response_id", "") or "",
+            stop_reason=finish,
+            usage=_usage_dict(getattr(resp, "usage_metadata", None)),
+        )
+
+
+_PROVIDER_CLASSES = {
+    "openai": OpenAIProvider,
+    "anthropic": AnthropicProvider,
+    "gemini": GeminiProvider,
+    "openai_compatible": OpenAICompatibleProvider,
+}
+
+
+def create_provider(key: str, api_key: str = "", base_url: str = "",
+                    timeout: float = DEFAULT_TIMEOUT_SECONDS) -> BaseProvider:
+    """Create a provider by key (see :data:`PROVIDERS`). An empty ``api_key``
+    lets the provider SDK read its environment variable."""
+    try:
+        cls = _PROVIDER_CLASSES[key]
+    except KeyError:
+        raise LLMProviderError(f"Unknown LLM provider: {key!r}", "model")
+    return cls(api_key=api_key, base_url=base_url, timeout=timeout)

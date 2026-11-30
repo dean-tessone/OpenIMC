@@ -49,7 +49,10 @@ dependencies = [
     "python-igraph>=0.11.0",
     "umap-learn>=0.5.0",
     "hdbscan>=0.8.0",
+    # LLM-based phenotyping providers.
     "openai>=1.42.0",
+    "anthropic>=2.0.0",
+    "google-genai>=3.0.0",
     "combat>=0.1.0",
     # Exact wheel-backed PyTorch release avoids harmonypy 2.0.0's native
     # CMake/BLAS/Armadillo build path and keeps scientific results reproducible.

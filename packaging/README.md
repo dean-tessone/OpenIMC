@@ -91,10 +91,11 @@ application bundle.
   first use. If fully offline operation is required, add the chosen weight files
   to the bundle and configure their runtime cache paths.
 - API credentials are never build inputs or bundle data. The build removes
-  `HF_TOKEN` and `OPENAI_API_KEY` from child-process environments
-  and scans the finished application for credential values and key-shaped
-  strings. GUI-entered Hugging Face and OpenAI keys are held in memory for the
-  current session only and are not included in saved OpenIMC state.
+  `HF_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and
+  `GOOGLE_API_KEY` from child-process environments and scans the finished
+  application for credential values and key-shaped strings. GUI-entered
+  Hugging Face and LLM provider keys are held in memory for the current session
+  only and are not included in saved OpenIMC state or user preferences.
 - The Windows bundle uses a project PyInstaller runtime hook to initialize
   PyTorch before Qt. This ordering is required by current Windows PyTorch and
   keeps the frozen Cellpose and CellSAM paths available.

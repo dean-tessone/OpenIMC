@@ -233,7 +233,7 @@ You can either:
 
 **Using LLM Annotation:**
 
-The LLM will ask you for an OpenAI API key. If you do not have an OpenAI API key, you can get one by signing up for an account at https://openai.com/ (see the Installation section for more details).
+The LLM dialog asks you to choose a provider (OpenAI, Anthropic, Google Gemini, or an OpenAI-compatible endpoint), enter an API key, and pick a model. Click **Refresh models** to list the models available to your key (see the Installation section for how to get a key).
 
 You can also provide context to the LLM (such as the cancer type, the tissue type, the treatment, the patient metadata, etc.)  
 This will help the LLM to generate more accurate cell type annotations.
@@ -247,11 +247,11 @@ This will help the LLM to generate more accurate cell type annotations.
 Once the LLM has suggested the cell types, you can choose from its suggestions and update your plot.
 
 .. figure:: _static/images/phenotyping.png
-   :alt: Phenotyping with ChatGPT suggestions
+   :alt: Phenotyping with LLM suggestions
    :width: 1000px
    :align: center
 
-   **Figure 9:** Phenotyping with ChatGPT suggestions.
+   **Figure 9:** Phenotyping with LLM suggestions.
 
 
 Step 7: Spatial Analysis

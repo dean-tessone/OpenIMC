@@ -347,17 +347,23 @@ Python package):
    - Browse and select your ``.ilp`` project file
    - Run inference on your images
 
-OpenAI API Key Setup
-~~~~~~~~~~~~~~~~~~~~
+LLM Provider API Key Setup
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To use the LLM-based cell phenotyping features, you'll need an OpenAI API key:
+LLM-based cell phenotyping needs an API key from one supported provider, or
+access to an OpenAI-compatible endpoint (such as an institutional gateway or a
+self-hosted model server):
 
-1. **Generate API Key**
-   - Visit `OpenAI Platform <https://platform.openai.com/>`_
-   - Sign up or log in to your account
-   - Navigate to the API section
-   - Click "Create new secret key"
-   - Copy the generated API key (starts with ``sk-``)
+- **OpenAI**: create a key at `OpenAI Platform <https://platform.openai.com/>`_
+  (``OPENAI_API_KEY``)
+- **Anthropic (Claude)**: create a key in the `Claude Console
+  <https://platform.claude.com/>`_ (``ANTHROPIC_API_KEY``)
+- **Google Gemini**: create a key in `Google AI Studio
+  <https://aistudio.google.com/>`_ (``GEMINI_API_KEY`` or ``GOOGLE_API_KEY``)
+
+Enter the key in the LLM phenotyping dialog, or set the environment variable
+before starting OpenIMC. Keys entered in the dialog are used only for that
+session and are never saved. See :doc:`llm_phenotyping` for details.
 
 CellSAM Model Access (Hugging Face)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -423,10 +429,10 @@ Common Issues
    - The integration uses Ilastik's headless mode, so full installation is
      required
 
-4. **OpenAI API errors**
+4. **LLM provider API errors**
 
-   - Verify your API key is correctly set
-   - Check your OpenAI account has sufficient credits
+   - Verify the API key matches the selected provider
+   - Check your provider account has sufficient credits or quota
    - Ensure internet connectivity
 
 5. **Memory issues with large datasets**
