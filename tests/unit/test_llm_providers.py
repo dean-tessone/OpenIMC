@@ -267,6 +267,7 @@ def test_cluster_results_carry_provenance_and_keys_are_not_saved(suggestion_dial
     reply = '```json\n{"cluster_id": "1", "phenotype_guesses": [{"name": "T cell", "confidence": 60}, {"name": "NK", "confidence": 60}]}\n```'
     fake = SimpleNamespace(generate=lambda request: SimpleNamespace(
         text=reply, model_reported="m-2026", response_id="r1", stop_reason="end", usage={"input_tokens": 5},
+        request_settings={"max_output_tokens": 16000, "temperature": None},
     ))
     provenance = clustering_module._build_llm_run_provenance(
         provider_key="openai", base_url="", model_requested="m", effort="high",
@@ -284,6 +285,10 @@ def test_cluster_results_carry_provenance_and_keys_are_not_saved(suggestion_dial
                 "timestamp_utc", "openimc_version"):
         assert key in prov
     assert prov["model_reported"] == "m-2026"
+    assert prov["json_repair_retry"] is False
+    assert prov["raw_response_text"] == reply
+    assert prov["request_settings"]["temperature"] is None
+    assert "openimc_git_commit" in prov
 
     dialog.api_key_edit.setText("sk-secret-value")
     dialog._remember_llm_settings("openai", "m", "high", "")
@@ -299,3 +304,142 @@ def test_json_parser_tolerates_fences_and_prose():
     assert _parse_json_object('Here you go: {"a": 1} thanks') == {"a": 1}
     assert _parse_json_object("[1, 2]") is None
     assert _parse_json_object("no json") is None
+
+
+# --------------------------------------------------------------------------- #
+# Feedback from issue #10 testing
+# --------------------------------------------------------------------------- #
+
+
+def test_anthropic_workspace_id_is_sent_as_header(monkeypatch):
+    pytest.importorskip("anthropic")
+    monkeypatch.delenv("ANTHROPIC_WORKSPACE_ID", raising=False)
+    client = create_provider("anthropic", api_key="test", workspace_id="wrkspc_1")._get_client()
+    assert client.default_headers.get("anthropic-workspace-id") == "wrkspc_1"
+
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_env")
+    client = create_provider("anthropic", api_key="test")._get_client()
+    assert client.default_headers.get("anthropic-workspace-id") == "wrkspc_env"
+
+    monkeypatch.delenv("ANTHROPIC_WORKSPACE_ID")
+    client = create_provider("anthropic", api_key="test")._get_client()
+    assert "anthropic-workspace-id" not in client.default_headers
+
+
+def test_gemini_client_retries_temporary_http_errors():
+    pytest.importorskip("google.genai")
+    provider = create_provider("gemini", api_key="test")
+    retry = provider._get_client()._api_client._http_options.retry_options
+    assert retry is not None and retry.attempts > 1
+    assert 503 in retry.http_status_codes and 429 in retry.http_status_codes
+
+
+def test_openai_compatible_reads_key_from_environment(monkeypatch):
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "env-key")
+    client = create_provider("openai_compatible", base_url="http://localhost:8000/v1")._get_client()
+    assert client.api_key == "env-key"
+    monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY")
+    client = create_provider("openai_compatible", base_url="http://localhost:8000/v1")._get_client()
+    assert client.api_key == "not-needed"
+
+
+def test_responses_record_request_settings():
+    provider = create_provider("anthropic", api_key="test")
+    messages = _Recorder(response=SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="{}")], stop_reason="end_turn",
+        model="claude-x", id="m", usage=None,
+    ))
+    provider._client = SimpleNamespace(messages=messages, models=_Recorder(items=[_anthropic_model("claude-x", ["high"])]))
+    provider.list_models()
+    out = provider.generate(LLMRequest(model="claude-x", system_prompt="s", user_prompt="u", effort="high"))
+    assert out.request_settings["thinking"] == {"type": "adaptive"}
+    assert out.request_settings["output_config"] == {"effort": "high"}
+    assert out.request_settings["temperature"] is None
+    assert out.request_settings["max_tokens"] == 16000
+
+
+def _provenance(**extra):
+    from openimc.ui.dialogs import clustering as clustering_module
+
+    return clustering_module._build_llm_run_provenance(
+        provider_key="gemini", base_url="", model_requested="m", effort="",
+        system_prompt_mode="Fine", system_prompt="SYS", feature_mode="Both",
+        top_k_intensity=5, top_k_morphometric=5, context_entered="", context_sent="IMC",
+        normalization=None, **extra,
+    )
+
+
+def test_dialog_retries_rate_limits_and_server_errors(suggestion_dialog, monkeypatch):
+    import time
+
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        if len(calls) < 3:
+            raise LLMProviderError("503 high demand", "other", retryable=True)
+        return SimpleNamespace(text='{"phenotype_guesses": [{"name": "B", "confidence": 1}]}',
+                               model_reported="m", response_id="r", stop_reason="STOP",
+                               usage={}, request_settings={})
+
+    cid, obj = suggestion_dialog._process_single_cluster(
+        "1", SimpleNamespace(generate=generate), {}, 5, "IMC", "m", "", _provenance())
+    assert "error" not in obj
+    assert obj["provenance"]["attempts"] == 3
+
+
+def test_failed_clusters_keep_error_and_provenance_for_export(suggestion_dialog, monkeypatch, tmp_path):
+    import json
+
+    from PyQt5 import QtWidgets
+
+    def generate(request):
+        raise LLMProviderError("bad model", "model")
+
+    dialog = suggestion_dialog
+    cid, obj = dialog._process_single_cluster(
+        "2", SimpleNamespace(generate=generate), {}, 5, "IMC", "m", "", _provenance())
+    assert obj["status"] == "failed" and obj["error"] == "bad model"
+    assert obj["provenance"]["error_category"] == "model"
+    assert obj["provenance"]["user_prompt"]
+
+    dialog._failures = {cid: obj}
+    out = tmp_path / "llm.json"
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out), ""))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a, **k: None)
+    dialog._export_llm_results()
+    exported = json.loads(out.read_text())
+    assert exported["2"]["error"] == "bad model"
+    assert exported["2"]["provenance"]["model_requested"] == "m"
+
+
+def test_prompt_describes_scaled_values_honestly():
+    from openimc.ui.dialogs.clustering import _describe_value_scale
+
+    zscore = _describe_value_scale("zscore", "arcsinh")
+    assert "z-score" in zscore and "arcsinh" in zscore and "not marker positivity" in zscore
+    assert "raw" not in zscore
+    assert "median" in _describe_value_scale("mad", "none")
+    assert "not rescaled" in _describe_value_scale("none", "arcsinh")
+    assert "not recorded" in _describe_value_scale(None, None)
+
+
+def test_dialog_records_clustering_scaling_and_workspace(suggestion_dialog):
+    dialog = suggestion_dialog
+    dialog._parent_dialog.last_clustering_params = {"method": "leiden", "scaling_method": "zscore", "seed": 42}
+    assert dialog._clustering_scaling() == "zscore"
+    clustering = dialog._clustering_provenance()
+    assert clustering["seed"] == 42 and "clustering_columns" in clustering
+    payload = dialog._build_prompt_payload("1", {}, 5, "IMC", system_prompt="SYS")
+    assert "z-score" in payload["user"]
+
+    dialog.show()
+    _select_provider(dialog, "anthropic")
+    assert dialog.workspace_id_edit.isVisible()
+    dialog.workspace_id_edit.setText("wrkspc_9")
+    assert dialog._get_provider().workspace_id == "wrkspc_9"
+    dialog._remember_llm_settings("anthropic", "claude-x", "", "")
+    assert dialog._saved_prefs["anthropic_workspace_id"] == "wrkspc_9"
+    _select_provider(dialog, "openai")
+    assert not dialog.workspace_id_edit.isVisible()

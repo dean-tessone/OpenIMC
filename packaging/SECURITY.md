@@ -43,11 +43,11 @@ credentials, and generated artifacts as separate trust boundaries.
 
 ## Credential handling
 
-`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`
-and `HF_TOKEN` are application runtime inputs, not compiled configuration or
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+`OPENAI_COMPATIBLE_API_KEY` and `HF_TOKEN` are application runtime inputs, not compiled configuration or
 build requirements. The GUI retains them in process memory for the current
 session. The LLM phenotyping dialog saves only non-secret choices (provider,
-model, effort level, base URL) to user preferences, never API keys. If the optional repository secret exists, the
+model, effort level, base URL, Anthropic workspace ID) to user preferences, never API keys. If the optional repository secret exists, the
 tagged functional test may receive `HF_TOKEN` through GitHub's
 masked secret environment for a live CellSAM check, but the PyInstaller step
 cannot access it and releases do not depend on it. Azure OIDC credentials and

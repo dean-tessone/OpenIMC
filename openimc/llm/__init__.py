@@ -1,6 +1,8 @@
 """Provider-neutral access to large language models used by OpenIMC."""
 
 from .providers import (  # noqa: F401
+    ANTHROPIC_WORKSPACE_ENV_VAR,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     EFFORT_DEFAULT,
     PROVIDERS,
     LLMProviderError,

@@ -16,6 +16,7 @@ SDKs are imported lazily so this module can be imported without them.
 
 from __future__ import annotations
 
+import os
 import typing
 from dataclasses import dataclass, field
 from importlib import metadata
@@ -48,6 +49,13 @@ _OPENAI_NON_TEXT_MARKERS = (
 DEFAULT_TIMEOUT_SECONDS = 300.0
 DEFAULT_MAX_OUTPUT_TOKENS = 16000
 
+#: Environment variable read when no Anthropic workspace ID is entered.
+ANTHROPIC_WORKSPACE_ENV_VAR = "ANTHROPIC_WORKSPACE_ID"
+
+# HTTP statuses google-genai retries (it does not retry unless asked to).
+_GEMINI_RETRY_STATUS_CODES = (408, 429, 500, 502, 503, 504)
+_GEMINI_RETRY_ATTEMPTS = 5
+
 
 @dataclass(frozen=True)
 class ProviderSpec:
@@ -58,6 +66,7 @@ class ProviderSpec:
     api_key_required: bool = True
     uses_base_url: bool = False
     api_key_hint: str = ""
+    uses_workspace_id: bool = False
 
 
 #: Supported providers, keyed by the name passed to :func:`create_provider`.
@@ -75,6 +84,7 @@ PROVIDERS: Dict[str, ProviderSpec] = {
         package="anthropic",
         env_vars=("ANTHROPIC_API_KEY",),
         api_key_hint="sk-ant-...",
+        uses_workspace_id=True,
     ),
     "gemini": ProviderSpec(
         key="gemini",
@@ -87,7 +97,7 @@ PROVIDERS: Dict[str, ProviderSpec] = {
         key="openai_compatible",
         label="OpenAI-compatible endpoint (custom base URL)",
         package="openai",
-        env_vars=(),
+        env_vars=("OPENAI_COMPATIBLE_API_KEY",),
         api_key_required=False,
         uses_base_url=True,
         api_key_hint="optional",
@@ -131,6 +141,9 @@ class LLMResponse:
     response_id: str = ""
     stop_reason: str = ""
     usage: Dict[str, Any] = field(default_factory=dict)
+    #: Generation settings actually sent (token limit, effort, thinking,
+    #: temperature), for provenance.
+    request_settings: Dict[str, Any] = field(default_factory=dict)
 
 
 class LLMProviderError(Exception):
@@ -185,9 +198,11 @@ class BaseProvider:
 
     spec: ProviderSpec
 
-    def __init__(self, api_key: str = "", base_url: str = "", timeout: float = DEFAULT_TIMEOUT_SECONDS):
+    def __init__(self, api_key: str = "", base_url: str = "", timeout: float = DEFAULT_TIMEOUT_SECONDS,
+                 workspace_id: str = ""):
         self.api_key = (api_key or "").strip()
         self.base_url = (base_url or "").strip()
+        self.workspace_id = (workspace_id or "").strip()
         self.timeout = timeout
         self._client = None
         self._model_cache: Dict[str, ModelInfo] = {}
@@ -335,6 +350,12 @@ class OpenAIProvider(BaseProvider):
             response_id=getattr(resp, "id", "") or "",
             stop_reason=status,
             usage=_usage_dict(getattr(resp, "usage", None)),
+            request_settings={
+                "api": "responses",
+                "max_output_tokens": kwargs["max_output_tokens"],
+                "reasoning": kwargs.get("reasoning"),
+                "temperature": None,
+            },
         )
 
 
@@ -353,8 +374,11 @@ class OpenAICompatibleProvider(OpenAIProvider):
             except ImportError as exc:  # pragma: no cover
                 raise _import_error(self.spec, exc)
             # Local servers often need no key, but the SDK requires a value.
+            api_key = self.api_key or next(
+                (os.environ[v] for v in self.spec.env_vars if os.environ.get(v)), ""
+            )
             self._client = openai.OpenAI(
-                api_key=self.api_key or "not-needed",
+                api_key=api_key or "not-needed",
                 base_url=self.base_url,
                 timeout=self.timeout,
             )
@@ -392,6 +416,12 @@ class OpenAICompatibleProvider(OpenAIProvider):
             response_id=getattr(resp, "id", "") or "",
             stop_reason=getattr(choice, "finish_reason", "") or "",
             usage=_usage_dict(getattr(resp, "usage", None)),
+            request_settings={
+                "api": "chat.completions",
+                "max_tokens": kwargs["max_tokens"],
+                "reasoning_effort": kwargs.get("reasoning_effort"),
+                "temperature": None,
+            },
         )
 
 
@@ -481,6 +511,11 @@ class AnthropicProvider(BaseProvider):
             kwargs: Dict[str, Any] = {"timeout": self.timeout}
             if self.api_key:
                 kwargs["api_key"] = self.api_key
+            # Keys created at the organization level (not inside a workspace)
+            # must name the workspace on every request.
+            workspace_id = self.workspace_id or os.environ.get(ANTHROPIC_WORKSPACE_ENV_VAR, "").strip()
+            if workspace_id:
+                kwargs["default_headers"] = {"anthropic-workspace-id": workspace_id}
             try:
                 self._client = anthropic.Anthropic(**kwargs)
             except anthropic.AnthropicError as exc:
@@ -556,6 +591,13 @@ class AnthropicProvider(BaseProvider):
             response_id=getattr(resp, "id", "") or "",
             stop_reason=stop_reason,
             usage=_usage_dict(getattr(resp, "usage", None)),
+            request_settings={
+                "api": "messages",
+                "max_tokens": kwargs["max_tokens"],
+                "output_config": kwargs.get("output_config"),
+                "thinking": kwargs.get("thinking"),
+                "temperature": None,
+            },
         )
 
 
@@ -597,7 +639,13 @@ class GeminiProvider(BaseProvider):
             except ImportError as exc:
                 raise _import_error(self.spec, exc)
             kwargs: Dict[str, Any] = {
-                "http_options": types.HttpOptions(timeout=int(self.timeout * 1000)),
+                "http_options": types.HttpOptions(
+                    timeout=int(self.timeout * 1000),
+                    retry_options=types.HttpRetryOptions(
+                        attempts=_GEMINI_RETRY_ATTEMPTS,
+                        http_status_codes=list(_GEMINI_RETRY_STATUS_CODES),
+                    ),
+                ),
             }
             if self.api_key:
                 kwargs["api_key"] = self.api_key
@@ -685,6 +733,13 @@ class GeminiProvider(BaseProvider):
             response_id=getattr(resp, "response_id", "") or "",
             stop_reason=finish,
             usage=_usage_dict(getattr(resp, "usage_metadata", None)),
+            request_settings={
+                "api": "generate_content",
+                "max_output_tokens": request.max_output_tokens,
+                "response_mime_type": "application/json",
+                "thinking_level": request.effort or None,
+                "temperature": None,
+            },
         )
 
 
@@ -697,11 +752,13 @@ _PROVIDER_CLASSES = {
 
 
 def create_provider(key: str, api_key: str = "", base_url: str = "",
-                    timeout: float = DEFAULT_TIMEOUT_SECONDS) -> BaseProvider:
+                    timeout: float = DEFAULT_TIMEOUT_SECONDS, workspace_id: str = "") -> BaseProvider:
     """Create a provider by key (see :data:`PROVIDERS`). An empty ``api_key``
-    lets the provider SDK read its environment variable."""
+    lets the provider SDK read its environment variable. ``workspace_id`` is
+    used by Anthropic only, for API keys not scoped to a workspace (falls back
+    to the ``ANTHROPIC_WORKSPACE_ID`` environment variable)."""
     try:
         cls = _PROVIDER_CLASSES[key]
     except KeyError:
         raise LLMProviderError(f"Unknown LLM provider: {key!r}", "model")
-    return cls(api_key=api_key, base_url=base_url, timeout=timeout)
+    return cls(api_key=api_key, base_url=base_url, timeout=timeout, workspace_id=workspace_id)

@@ -59,15 +59,19 @@ OpenIMC does not ship a fixed model list. Models change every few months, so the
      - Uses the Responses API.
    * - Anthropic (Claude)
      - ``ANTHROPIC_API_KEY``
-     - Uses the Messages API.
+     - Uses the Messages API. Keys created at the organization level (not inside a workspace) also need a **Workspace ID** (or ``ANTHROPIC_WORKSPACE_ID``).
    * - Google Gemini
      - ``GEMINI_API_KEY`` or ``GOOGLE_API_KEY``
      - Uses the Gemini API (``google-genai`` package).
    * - OpenAI-compatible endpoint
-     - Optional
+     - Optional (``OPENAI_COMPATIBLE_API_KEY``)
      - Any server that implements the OpenAI Chat Completions API at a custom base URL, such as an institutional gateway, vLLM, Ollama, LM Studio, or LiteLLM. Useful where external APIs are restricted or for self-hosted models.
 
-You can type the API key into the dialog, or leave it blank to use the environment variable listed above. OpenIMC never saves API keys. It remembers only the provider, the last model and effort level for each provider, and the base URL.
+You can type the API key into the dialog, or leave it blank to use the environment variable listed above. OpenIMC never saves API keys. It remembers only the provider, the last model and effort level for each provider, the base URL, and the Anthropic workspace ID.
+
+**Anthropic workspace ID:** Anthropic API keys created inside a workspace work as they are. A key created at the organization level is not tied to a workspace, and Anthropic rejects its requests with "This API key is not scoped to a workspace". Enter the workspace ID (shown in the Claude Console under **Workspaces**) in the **Workspace ID** field, or set ``ANTHROPIC_WORKSPACE_ID``. Using a key created inside a workspace avoids the need for it.
+
+**Temporary errors:** Rate limits, overloaded servers (for example HTTP 503 "high demand"), and timeouts are retried automatically, first by the provider package and then up to four attempts per cluster with increasing delays. Errors that will not go away on retry (an invalid key, an unknown model, an unsupported effort level) fail immediately.
 
 **Choosing a model:**
 
@@ -163,13 +167,15 @@ Controls the level of detail in suggestions:
   - Can specify subtypes when confidence is high (>50%)
   - Better for exploratory analysis or uncertain datasets
 
-**5. Normalization Context:**
+**5. Value Scale:**
 
-Automatically detected from your feature extraction settings:
+The statistics are computed from the same matrix used for clustering, so they include any per-feature scaling chosen in the clustering dialog. The prompt tells the model which scale it is reading, using both your feature-extraction transform (arcsinh or none) and the clustering scaling:
 
-- If arcsinh transformation was used: "intensities are arcsinh-transformed"
-- If raw values: "intensities are raw values"
-- Helps LLM interpret marker expression values correctly
+- **None (no scaling)**: values are the extracted intensities. ``pct_pos`` is the fraction of cells with a value above 0.
+- **Z-score**: 0 is the mean of all cells and units are standard deviations. ``pct_pos`` is the fraction of cells above the all-cell mean, *not* marker positivity, and ``logFC`` is unreliable on centred values, so the model is told to rely on ``z`` and ``auroc``.
+- **MAD**: as for z-score, but centred on the median.
+
+If the transform or the scaling is not known (for example when features or clusters were loaded from a file), the prompt says so rather than assuming raw values. The description sent is recorded as ``value_semantics`` in the provenance.
 
 Outputs
 -------
@@ -236,7 +242,8 @@ Each cluster's result includes a ``provenance`` object, so annotations can be re
 
    "provenance": {
      "timestamp_utc": "2026-11-30T18:02:11+00:00",
-     "openimc_version": "1.1.3",
+     "openimc_version": "1.2.0",
+     "openimc_git_commit": null,
      "provider": "anthropic",
      "provider_label": "Anthropic (Claude)",
      "provider_sdk": "anthropic",
@@ -254,12 +261,35 @@ Each cluster's result includes a ``provenance`` object, so annotations can be re
      "context_entered": "human colorectal cancer",
      "context_sent": "human colorectal cancer",
      "normalization": "arcsinh",
+     "clustering_scaling": "zscore",
+     "value_semantics": "Values are arcsinh-transformed intensities, then z-score scaled ...",
+     "clustering": {"method": "leiden", "scaling_method": "zscore", "resolution_parameter": 1.0,
+                    "n_neighbors": 15, "seed": 42, "clustering_columns": ["CD3_mean", "..."], "...": "..."},
+     "anthropic_workspace_id": null,
+     "max_output_tokens_requested": 16000,
+     "attempts": 1,
+     "json_repair_retry": false,
+     "model_reported": "claude-opus-5-5",
      "response_id": "msg_...",
      "stop_reason": "end_turn",
-     "usage": {"input_tokens": 1830, "output_tokens": 412}
+     "usage": {"input_tokens": 1830, "output_tokens": 412},
+     "request_settings": {"api": "messages", "max_tokens": 16000, "output_config": {"effort": "high"},
+                          "thinking": {"type": "adaptive"}, "temperature": null},
+     "raw_response_text": "{\"cluster_id\": \"1\", ...}"
    }
 
-``model_requested`` is the model ID you selected; ``model_reported`` is the exact model version the provider says answered, which can differ when you select an alias. ``effort`` is ``null`` when **Provider default** was used. ``user_prompt`` is the exact marker statistics sent for that cluster. Results produced by OpenIMC versions before provider support have no ``provenance`` object.
+``model_requested`` is the model ID you selected; ``model_reported`` is the exact model version the provider says answered, which can differ when you select an alias. ``effort`` is ``null`` when **Provider default** was used. ``user_prompt`` is the exact marker statistics sent for that cluster.
+
+Other fields:
+
+- ``openimc_git_commit``: the commit of a source checkout (with ``-dirty`` if it has local edits); ``null`` for installed releases, where ``openimc_version`` identifies the build.
+- ``clustering``: the settings of the clustering run whose clusters were annotated (method, scaling, PCA, number of clusters or resolution, neighbours, seed, source files and the columns clustered). ``null`` when the clusters were loaded rather than computed in this session.
+- ``request_settings``: the generation settings actually sent, including the output token limit, effort or thinking settings, and ``temperature`` (always ``null``: OpenIMC does not set one, so the provider default applies).
+- ``json_repair_retry``: ``true`` when the first reply was not valid JSON and OpenIMC asked again. The repeated request's system prompt is then stored in ``system_prompt_sent`` and the first reply in ``raw_response_text_before_repair``.
+- ``attempts``: requests made, including retries after temporary errors.
+- ``raw_response_text``: the model's reply exactly as received.
+
+**Failed clusters** are exported too, with ``"status": "failed"``, the ``error`` message, and the same ``provenance`` (plus ``error_category``), so a run in which every cluster failed can still be documented. Failed clusters are not cached or applied. Results produced by OpenIMC versions before provider support have no ``provenance`` object.
 
 Fine vs. Broad Mode
 -------------------
@@ -332,6 +362,7 @@ Using LLM-Based Phenotyping in the GUI
    - **Base URL**: Only for OpenAI-compatible endpoints (e.g., ``https://llm.example.edu/v1``)
    - **API key**: Enter the provider's API key, or leave blank to use the environment variable
      (see `Providers and Models`_). The key is masked and is never saved.
+   - **Workspace ID**: Anthropic only, and only for keys not scoped to a workspace
    - **Cohort/tissue context**: Enter optional context (e.g., "human colorectal cancer")
    - **Model**: Click **Refresh models** and pick a model, or type any model ID
    - **Effort level**: **Provider default**, or a level the model supports

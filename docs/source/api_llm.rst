@@ -35,11 +35,23 @@ Example
    ))
    print(response.text, response.model_reported, response.usage)
 
-For an OpenAI-compatible endpoint, pass ``base_url``:
+For an OpenAI-compatible endpoint, pass ``base_url`` (the key, if needed, can
+come from ``OPENAI_COMPATIBLE_API_KEY``):
 
 .. code-block:: python
 
    provider = create_provider("openai_compatible", base_url="http://localhost:11434/v1")
+
+For an Anthropic key that is not scoped to a workspace, pass ``workspace_id``
+(or set ``ANTHROPIC_WORKSPACE_ID``):
+
+.. code-block:: python
+
+   provider = create_provider("anthropic", workspace_id="wrkspc_...")
+
+:class:`~openimc.llm.LLMResponse` records the generation settings actually sent
+in ``request_settings`` (token limit, effort or thinking, and ``temperature``,
+which OpenIMC never sets).
 
 Model lists and effort levels
 -----------------------------
@@ -58,7 +70,9 @@ Errors
 Every provider raises :class:`~openimc.llm.LLMProviderError`. Its ``category``
 is one of ``auth``, ``rate_limit``, ``connection``, ``model``, ``refusal``,
 ``incomplete``, ``dependency`` or ``other``, and ``retryable`` marks transient
-failures.
+failures. Gemini requests are retried by the ``google-genai`` client on HTTP
+408, 429, 500, 502, 503 and 504; the OpenAI and Anthropic packages retry
+temporary errors by default.
 
 Reference
 ---------

@@ -37,6 +37,7 @@ SENSITIVE_ENVIRONMENT_VARIABLES = (
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "OPENAI_COMPATIBLE_API_KEY",
 )
 SECRET_PATTERNS = (
     re.compile(rb"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}"),

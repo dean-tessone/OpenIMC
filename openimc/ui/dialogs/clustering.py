@@ -40,10 +40,12 @@ import json
 import math
 from openimc.utils.logger import get_logger
 from openimc.llm import (
+    ANTHROPIC_WORKSPACE_ENV_VAR,
     EFFORT_DEFAULT,
     PROVIDERS as LLM_PROVIDERS,
     LLMProviderError,
     LLMRequest,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     create_provider as create_llm_provider,
     sdk_version as llm_sdk_version,
 )
@@ -11370,10 +11372,89 @@ def _openimc_version() -> str:
     return "unknown"
 
 
+def _openimc_git_commit():
+    """Commit of a source checkout (with "-dirty" for local edits), else None."""
+    import subprocess
+
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return None
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        if not commit:
+            return None
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=repo, capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        return commit + ("-dirty" if dirty else "")
+    except Exception:
+        return None
+
+
+_SCALING_LABELS = {
+    "None (no scaling)": "none",
+    "Z-score": "zscore",
+    "MAD (Median Absolute Deviation)": "mad",
+}
+
+
+def _describe_value_scale(clustering_scaling, extraction_method) -> str:
+    """Plain-language description of the values sent to the model.
+
+    The statistics are computed on the matrix used for clustering, so any
+    clustering scaling applies on top of the feature-extraction transform.
+    """
+    if extraction_method == "arcsinh":
+        base = "arcsinh-transformed intensities"
+    elif extraction_method in ("none", None, ""):
+        base = "intensities without arcsinh transformation" if extraction_method == "none" else (
+            "intensities (whether they were arcsinh-transformed is not recorded)"
+        )
+    else:
+        base = f"intensities transformed with '{extraction_method}'"
+    if clustering_scaling == "zscore":
+        return (
+            f"Values are {base}, then z-score scaled per feature across all cells "
+            "(0 = mean of all cells; units are standard deviations). Higher = more expression. "
+            "pct_pos is the fraction of cells above the all-cell mean, not marker positivity. "
+            "logFC compares scaled means and is unreliable; prefer z and auroc."
+        )
+    if clustering_scaling == "mad":
+        return (
+            f"Values are {base}, then scaled per feature by median and MAD across all cells "
+            "(0 = median of all cells). Higher = more expression. "
+            "pct_pos is the fraction of cells above the all-cell median, not marker positivity. "
+            "logFC compares scaled means and is unreliable; prefer z and auroc."
+        )
+    if clustering_scaling == "none":
+        return (
+            f"Values are {base}, not rescaled. Higher = more expression. "
+            "pct_pos is the fraction of cells with a value above 0."
+        )
+    return (
+        f"Values are {base}; any per-feature scaling applied before clustering is not recorded. "
+        "Higher = more expression. pct_pos is the fraction of cells with a value above 0, "
+        "which may not mean marker positivity."
+    )
+
+
+def _json_safe(value):
+    try:
+        return json.loads(json.dumps(value, default=str))
+    except Exception:
+        return str(value)
+
+
 def _build_llm_run_provenance(*, provider_key: str, base_url: str, model_requested: str,
                               effort: str, system_prompt_mode: str, system_prompt: str,
                               feature_mode: str, top_k_intensity, top_k_morphometric,
-                              context_entered: str, context_sent: str, normalization) -> dict:
+                              context_entered: str, context_sent: str, normalization,
+                              clustering_scaling=None, value_semantics: str = "",
+                              clustering=None, workspace_id: str = "",
+                              max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS) -> dict:
     """Settings that produced an LLM phenotype suggestion, for methods reporting."""
     from datetime import datetime, timezone
 
@@ -11381,6 +11462,7 @@ def _build_llm_run_provenance(*, provider_key: str, base_url: str, model_request
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "openimc_version": _openimc_version(),
+        "openimc_git_commit": _openimc_git_commit(),
         "provider": provider_key,
         "provider_label": spec.label,
         "provider_sdk": spec.package,
@@ -11396,6 +11478,11 @@ def _build_llm_run_provenance(*, provider_key: str, base_url: str, model_request
         "context_entered": context_entered,
         "context_sent": context_sent,
         "normalization": normalization,
+        "clustering_scaling": clustering_scaling,
+        "value_semantics": value_semantics,
+        "clustering": _json_safe(clustering) if clustering else None,
+        "anthropic_workspace_id": workspace_id or None,
+        "max_output_tokens_requested": max_output_tokens,
     }
 
 
@@ -11491,6 +11578,18 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         self._api_key_note.setWordWrap(True)
         self._api_key_note.setStyleSheet("QLabel { color: #666; font-size: 9pt; }")
         form.addRow("", self._api_key_note)
+
+        # Anthropic workspace ID, needed only for organization-level API keys
+        # that are not scoped to a workspace.
+        self.workspace_id_edit = QtWidgets.QLineEdit()
+        self.workspace_id_edit.setPlaceholderText(
+            f"Optional: only for keys not scoped to a workspace (or set {ANTHROPIC_WORKSPACE_ENV_VAR})"
+        )
+        self.workspace_id_edit.setToolTip(
+            "Sent as the anthropic-workspace-id header. Leave blank for keys created inside a workspace."
+        )
+        self._workspace_id_label = QtWidgets.QLabel("Workspace ID:")
+        form.addRow(self._workspace_id_label, self.workspace_id_edit)
 
         self.context_edit = QtWidgets.QLineEdit()
         self.context_edit.setPlaceholderText("e.g., human colorectal cancer (optional)")
@@ -11628,6 +11727,7 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         
         # Initialize suggestions dict - will be populated from cache or new results
         self._suggestions = {}  # cluster_id -> parsed json
+        self._failures = {}  # cluster_id -> {'error', 'provenance'} from the last run
         
         # Check for cached results and display them immediately
         self._check_and_display_cached_results()
@@ -11696,12 +11796,19 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         key = self._current_provider_key()
         api_key = self.api_key_edit.text().strip()
         base_url = self.base_url_edit.text().strip() if LLM_PROVIDERS[key].uses_base_url else ""
+        workspace_id = self._workspace_id()
         cached = self._providers_cache.get(key)
-        if cached is not None and cached.api_key == api_key and cached.base_url == base_url:
+        if (cached is not None and cached.api_key == api_key and cached.base_url == base_url
+                and cached.workspace_id == workspace_id):
             return cached
-        provider = create_llm_provider(key, api_key=api_key, base_url=base_url)
+        provider = create_llm_provider(key, api_key=api_key, base_url=base_url, workspace_id=workspace_id)
         self._providers_cache[key] = provider
         return provider
+
+    def _workspace_id(self) -> str:
+        if not LLM_PROVIDERS[self._current_provider_key()].uses_workspace_id:
+            return ""
+        return self.workspace_id_edit.text().strip()
 
     def _on_provider_changed(self):
         key = self._current_provider_key()
@@ -11710,6 +11817,10 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         self.base_url_edit.setVisible(spec.uses_base_url)
         if spec.uses_base_url and not self.base_url_edit.text():
             self.base_url_edit.setText(self._llm_prefs.get("base_url", ""))
+        self._workspace_id_label.setVisible(spec.uses_workspace_id)
+        self.workspace_id_edit.setVisible(spec.uses_workspace_id)
+        if spec.uses_workspace_id and not self.workspace_id_edit.text():
+            self.workspace_id_edit.setText(self._llm_prefs.get("anthropic_workspace_id", ""))
 
         env_found = next((name for name in spec.env_vars if os.environ.get(name)), None)
         if env_found:
@@ -11852,6 +11963,35 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
             return EFFORT_DEFAULT
         return text
 
+    def _extraction_normalization(self):
+        """Transform applied at feature extraction ('arcsinh', 'none'), or None
+        when not recorded (e.g. features loaded from a file)."""
+        if isinstance(self.normalization_config, dict):
+            return self.normalization_config.get('method') or 'none'
+        return None
+
+    def _clustering_scaling(self):
+        """Per-feature scaling of the clustering matrix ('none', 'zscore',
+        'mad'), or None when unknown."""
+        params = getattr(self._parent_dialog, 'last_clustering_params', None) or {}
+        scaling = params.get('scaling_method')
+        if scaling:
+            return scaling
+        text = getattr(self._parent_dialog, 'clustering_scaling_method', None)
+        return _SCALING_LABELS.get(text, text) if text else None
+
+    def _clustering_provenance(self):
+        """Settings of the clustering run whose clusters are annotated."""
+        params = getattr(self._parent_dialog, 'last_clustering_params', None)
+        if not params:
+            return None
+        info = dict(params)
+        info.setdefault('method', getattr(self._parent_dialog, 'last_clustering_method', None))
+        columns = getattr(self._parent_dialog, 'clustered_data', None)
+        if columns is not None:
+            info['clustering_columns'] = [c for c in columns.columns if c != 'cluster']
+        return info
+
     def _remember_llm_settings(self, provider_key: str, model_id: str, effort: str, base_url: str):
         prefs = dict(self._llm_prefs)
         prefs["provider"] = provider_key
@@ -11859,6 +11999,9 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         prefs.setdefault("efforts", {})[provider_key] = effort
         if LLM_PROVIDERS[provider_key].uses_base_url:
             prefs["base_url"] = base_url
+        if LLM_PROVIDERS[provider_key].uses_workspace_id:
+            # A workspace ID is an identifier, not a credential.
+            prefs["anthropic_workspace_id"] = self._workspace_id()
         self._llm_prefs = prefs
         _save_llm_preferences(prefs)
 
@@ -11993,12 +12136,17 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
 
     def _export_llm_results(self):
         """Export LLM results to a JSON file."""
-        if not self._suggestions:
+        if not self._suggestions and not self._failures:
             QtWidgets.QMessageBox.warning(self, "No Results", "No LLM results available to export.")
             return
         
-        # Prepare export data - convert integer keys to strings for JSON compatibility
+        # Prepare export data - convert integer keys to strings for JSON compatibility.
+        # Failed clusters from the last run are included with their error and
+        # provenance unless an earlier run succeeded for them.
         export_data = {}
+        for cid_int, failure in self._failures.items():
+            if cid_int not in self._suggestions:
+                export_data[str(cid_int)] = dict(failure, cluster_id=str(cid_int))
         for cid_int, result in self._suggestions.items():
             # Convert cluster_id to string for JSON export
             export_result = result.copy()
@@ -12037,57 +12185,74 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
 
     def _process_single_cluster(self, cid, provider, stats_per_cluster, k_int, context_str,
                                 model_name, effort, run_provenance):
-        """Process a single cluster with LLM API call. Used as worker function for ThreadPoolExecutor."""
+        """Process a single cluster with LLM API call. Used as worker function for ThreadPoolExecutor.
+
+        Returns ``(cluster_id, result)``. A failed cluster's result has an
+        ``error`` key and still carries ``provenance``.
+        """
+        import random
         import time
 
         cid_int = int(cid)
-        max_retries = 3  # Maximum number of retries for timeout/connection errors
-        retry_delay = 2  # Initial delay between retries (seconds)
+        max_attempts = 4  # attempts for temporary errors (rate limits, 5xx, timeouts)
+        retry_delay = 2.0  # initial delay between attempts (seconds), doubled each time
         payload = self._build_prompt_payload(
             cid, stats_per_cluster.get(cid, {}), k_int, context_str,
             system_prompt=run_provenance['system_prompt'],
+            semantics=run_provenance.get('value_semantics') or None,
         )
+        provenance = dict(run_provenance)
+        provenance['user_prompt'] = payload['user']
+        provenance['json_repair_retry'] = False
 
-        for attempt in range(max_retries):
+        def failed(message, category=None):
+            provenance['error_category'] = category
+            return (cid_int, {'cluster_id': str(cid_int), 'status': 'failed',
+                              'error': message, 'provenance': provenance})
+
+        for attempt in range(max_attempts):
+            provenance['attempts'] = attempt + 1
             try:
                 request = LLMRequest(
                     model=model_name,
                     system_prompt=payload['system'],
                     user_prompt=payload['user'],
                     effort=effort,
+                    max_output_tokens=run_provenance.get('max_output_tokens_requested') or DEFAULT_MAX_OUTPUT_TOKENS,
                 )
                 response = provider.generate(request)
                 obj = self._validate_json(response.text, cid)
                 if obj is None:
-                    # One retry with repair instruction
+                    # One retry with a repair instruction; record what was sent.
+                    provenance['json_repair_retry'] = True
+                    provenance['raw_response_text_before_repair'] = response.text
                     request.system_prompt = payload['system'] + " " + _JSON_REPAIR_INSTRUCTION
+                    provenance['system_prompt_sent'] = request.system_prompt
                     response = provider.generate(request)
                     obj = self._validate_json(response.text, cid)
+                provenance.update({
+                    'model_reported': response.model_reported,
+                    'response_id': response.response_id,
+                    'stop_reason': response.stop_reason,
+                    'usage': response.usage,
+                    'request_settings': response.request_settings,
+                    'raw_response_text': response.text,
+                })
                 if obj is not None:
-                    provenance = dict(run_provenance)
-                    provenance.update({
-                        'model_reported': response.model_reported,
-                        'response_id': response.response_id,
-                        'stop_reason': response.stop_reason,
-                        'usage': response.usage,
-                        'user_prompt': payload['user'],
-                    })
                     obj['provenance'] = provenance
-                    # Return with consistent integer keys
                     return (cid_int, obj)
-                return (cid_int, {'error': 'The model did not return valid JSON.'})
+                return failed('The model did not return valid JSON.', 'invalid_json')
             except LLMProviderError as e:
-                # The SDKs already retry transient errors; retry connection
-                # failures a few more times with backoff.
-                if e.retryable and e.category == 'connection' and attempt < max_retries - 1:
-                    time.sleep(retry_delay * (2 ** attempt))
+                # Temporary failures (rate limits, overloaded servers, timeouts)
+                # are retried with exponential backoff and jitter.
+                if e.retryable and attempt < max_attempts - 1:
+                    time.sleep(retry_delay * (2 ** attempt) * (0.75 + random.random() * 0.5))
                     continue
-                return (cid_int, {'error': str(e)})
+                return failed(str(e), e.category)
             except Exception as e:
-                return (cid_int, {'error': str(e)})
+                return failed(str(e), 'other')
 
-        # Should not reach here, but just in case
-        return (cid_int, {'error': 'Max retries exceeded'})
+        return failed('Max retries exceeded', 'other')
 
     def _run(self):
         # Disable the run button to prevent multiple clicks
@@ -12145,6 +12310,8 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
             k_morpho = self.k_morpho_spin.value()
             raw_context = self.context_edit.text().strip()
             context_str = raw_context or "IMC panel of single cells"
+            normalization_method = self._extraction_normalization()
+            clustering_scaling = self._clustering_scaling()
             run_provenance = _build_llm_run_provenance(
                 provider_key=provider_key,
                 base_url=base_url,
@@ -12157,7 +12324,11 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 top_k_morphometric=k_morpho if mode != "Markers only" else None,
                 context_entered=raw_context,
                 context_sent=context_str,
-                normalization=(self.normalization_config or {}).get('method') if isinstance(self.normalization_config, dict) else None,
+                normalization=normalization_method,
+                clustering_scaling=clustering_scaling,
+                value_semantics=_describe_value_scale(clustering_scaling, normalization_method),
+                clustering=self._clustering_provenance(),
+                workspace_id=self._workspace_id(),
             )
             
             # Use k_int as the K parameter for consistency
@@ -12205,12 +12376,16 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                         cid = future_to_cid[future]
                         cid_int = int(cid)
                         # Store error in results_dict
-                        results_dict[cid_int] = {'error': str(e)}
+                        results_dict[cid_int] = {
+                            'cluster_id': str(cid_int), 'status': 'failed', 'error': str(e),
+                            'provenance': dict(run_provenance),
+                        }
                         completed_count += 1
                         self.progress.setValue(completed_count)
                         QtWidgets.QApplication.processEvents()
                 
                 # Now collect results in the original cluster order to maintain consistency
+                self._failures = {}
                 for cid in self._cluster_ids:
                     cid_int = int(cid)
                     if cid_int in results_dict:
@@ -12218,9 +12393,10 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                         if obj is not None and 'error' not in obj:
                             results[cid_int] = obj
                             self._suggestions[cid_int] = obj
+                            self._failures.pop(cid_int, None)
                         elif obj is not None and 'error' in obj:
-                            # Error will be shown to user after all processing completes
-                            pass
+                            # Kept for export; shown to the user after processing.
+                            self._failures[cid_int] = obj
             
             # Track errors for user notification
             errors = []
@@ -12237,6 +12413,7 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 self._save_results_to_cache(results)
                 self._render_choices(results)
                 self.apply_btn.setEnabled(True)
+            if results or self._failures:
                 self.export_btn.setEnabled(True)
                 self.export_btn.show()
             
@@ -12548,21 +12725,17 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
             )
         return system_prompt + " Schema: " + json.dumps(_PHENOTYPE_OUTPUT_SCHEMA, indent=2)
 
-    def _build_prompt_payload(self, cid, stat_obj, K: int, context_str: str, system_prompt: Optional[str] = None):
+    def _build_prompt_payload(self, cid, stat_obj, K: int, context_str: str, system_prompt: Optional[str] = None,
+                              semantics: Optional[str] = None):
         """Return the provider-neutral system and user prompt text for a cluster.
 
         Pass ``system_prompt`` when calling from a worker thread so Qt widgets
         are not read off the GUI thread.
         """
-        # Determine if arcsinh transformation was used during feature extraction
-        arcsinh_used = (self.normalization_config is not None and 
-                       self.normalization_config.get('method') == 'arcsinh')
-        
-        # Set semantics based on whether arcsinh transformation was applied
-        if arcsinh_used:
-            semantics = 'intensities are arcsinh-transformed; higher = more expression'
-        else:
-            semantics = 'intensities are raw values; higher = more expression'
+        # Describe the values honestly: the statistics come from the matrix
+        # used for clustering, including any per-feature scaling.
+        if semantics is None:
+            semantics = _describe_value_scale(self._clustering_scaling(), self._extraction_normalization())
         
         user_context = {
             'context': context_str,
