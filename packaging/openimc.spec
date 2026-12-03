@@ -106,6 +106,8 @@ for distribution_name in (
     "leidenalg",
     "matplotlib",
     "openai",
+    "anthropic",
+    "google-genai",
     "pip",
     "python-igraph",
     "readimc",

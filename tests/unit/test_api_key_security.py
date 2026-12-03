@@ -112,3 +112,10 @@ def test_hugging_face_token_patterns_are_detected(tmp_path):
     path = tmp_path / "config.txt"
     path.write_text("hf_" + "a" * 32)
     assert build_desktop._file_contains_secret(path, (), scan_key_patterns=True)
+
+
+def test_llm_provider_key_patterns_are_detected(tmp_path):
+    for content in ("sk-ant-api03-" + "a" * 40, "AIza" + "b" * 35):
+        path = tmp_path / "config.txt"
+        path.write_text(content)
+        assert build_desktop._file_contains_secret(path, (), scan_key_patterns=True)

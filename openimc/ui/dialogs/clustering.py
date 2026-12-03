@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import os
 import pandas as pd
 import multiprocessing as mp
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -39,6 +39,16 @@ from skimage.measure import regionprops
 import json
 import math
 from openimc.utils.logger import get_logger
+from openimc.llm import (
+    ANTHROPIC_WORKSPACE_ENV_VAR,
+    EFFORT_DEFAULT,
+    PROVIDERS as LLM_PROVIDERS,
+    LLMProviderError,
+    LLMRequest,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    create_provider as create_llm_provider,
+    sdk_version as llm_sdk_version,
+)
 from openimc.ui.dialogs.figure_save_dialog import save_figure_with_options
 from openimc.ui.dialogs.plot_config_dialog import PlotConfigDialog
 from openimc.ui.dialogs.progress_dialog import run_blocking_task_with_progress
@@ -1892,7 +1902,13 @@ class CellClusteringDialog(QtWidgets.QDialog):
                 "pca_input_feature_count": pca_metadata.get("pca_input_feature_count", len(features_used_for_clustering)),
                 "n_cells": int(len(self.clustered_data)) if self.clustered_data is not None else 0,
                 "source_files": self._get_source_files_for_logging(),
+                "feature_set": self.get_active_feature_set_key(),
+                "feature_table": getattr(self.parent(), 'feature_table_source', None) if self.parent() is not None else None,
             }
+            if cluster_method not in ("kmeans", "hierarchical"):
+                # n_clusters is only an input for k-means and hierarchical
+                # clustering; other methods report n_clusters_found.
+                params.pop("n_clusters", None)
             
             if cluster_method == "leiden":
                 if self.resolution_radio.isChecked():
@@ -1902,10 +1918,12 @@ class CellClusteringDialog(QtWidgets.QDialog):
                 params["seed"] = self.seed_spinbox.value()
                 params["n_neighbors"] = self.n_neighbors_spinbox.value()
                 params["distance_metric"] = self.leiden_metric_combo.currentText()
+                params["use_jaccard"] = self.jaccard_checkbox.isChecked()
             elif cluster_method == "louvain":
                 params["seed"] = self.seed_spinbox.value()
                 params["n_neighbors"] = self.n_neighbors_spinbox.value()
                 params["distance_metric"] = self.leiden_metric_combo.currentText()
+                params["use_jaccard"] = self.jaccard_checkbox.isChecked()
             elif cluster_method == "hdbscan":
                 params["min_cluster_size"] = self.min_cluster_size_spinbox.value()
                 params["min_samples"] = self.min_samples_spinbox.value()
@@ -8404,7 +8422,7 @@ class CellClusteringDialog(QtWidgets.QDialog):
         # LLM assist row
         llm_row = QtWidgets.QHBoxLayout()
         llm_btn = QtWidgets.QPushButton("Suggest phenotypes with LLM…")
-        llm_btn.setToolTip("Requires OpenAI API key. Uses per-cluster marker statistics.")
+        llm_btn.setToolTip("Requires an API key for OpenAI, Anthropic, Google Gemini, or an OpenAI-compatible endpoint. Uses per-cluster marker statistics.")
         llm_row.addWidget(llm_btn)
         llm_row.addStretch()
         v.addLayout(llm_row)
@@ -11294,6 +11312,245 @@ class GatingRulesDialog(QtWidgets.QDialog):
         return [r.copy() for r in self._rules]
 
 
+# --------------------------------------------------------------------------- #
+# LLM phenotyping helpers
+# --------------------------------------------------------------------------- #
+
+_EFFORT_DEFAULT_LABEL = "Provider default"
+_JSON_REPAIR_INSTRUCTION = "Return valid JSON only, no prose."
+_LLM_PREFERENCES_KEY = "llm_phenotyping"
+_PHENOTYPE_OUTPUT_SCHEMA = {
+    "cluster_id": "string",
+    "phenotype_guesses": [{"name": "string", "rationale": "string", "confidence": "number"}],
+    "key_markers_positive": ["string"],
+    "key_markers_negative": ["string"],
+    "notes": "string",
+}
+# Keeps model-listing threads alive if the dialog closes while they run.
+_ACTIVE_LLM_THREADS = set()
+_LLM_MAX_RETRY_WAIT_SECONDS = 120.0
+_LLM_DEFAULT_PARALLEL_REQUESTS = 4
+
+
+def _result_run_id(result):
+    prov = result.get('provenance') if isinstance(result, dict) else None
+    return prov.get('run_id') if isinstance(prov, dict) else None
+
+
+def _distinct_run_ids(results) -> set:
+    """Run IDs of a set of results (None for results without provenance)."""
+    return {_result_run_id(r) for r in results}
+
+
+def _parse_json_object(text: str):
+    """Parse a JSON object from model output, tolerating code fences or
+    surrounding prose. Returns None when no object can be parsed."""
+    if not isinstance(text, str):
+        return None
+    candidate = text.strip()
+    if candidate.startswith("```"):
+        candidate = candidate.split("\n", 1)[1] if "\n" in candidate else ""
+        if candidate.rstrip().endswith("```"):
+            candidate = candidate.rstrip()[:-3]
+    try:
+        obj = json.loads(candidate)
+    except (json.JSONDecodeError, ValueError):
+        start, end = candidate.find("{"), candidate.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            obj = json.loads(candidate[start:end + 1])
+        except (json.JSONDecodeError, ValueError):
+            return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _load_llm_preferences() -> dict:
+    """Non-secret LLM settings (provider, last model, effort, base URL).
+    API keys are never stored."""
+    try:
+        from openimc.ui.dialogs.display_settings_dialog import _load_user_preferences
+        prefs = _load_user_preferences().get(_LLM_PREFERENCES_KEY)
+    except Exception:
+        return {}
+    return prefs if isinstance(prefs, dict) else {}
+
+
+def _save_llm_preferences(prefs: dict) -> None:
+    try:
+        from openimc.ui.dialogs.display_settings_dialog import _save_user_preferences
+        _save_user_preferences({_LLM_PREFERENCES_KEY: prefs})
+    except Exception:
+        pass
+
+
+def _openimc_version() -> str:
+    for dist in ("OpenIMC", "openimc"):
+        version = llm_sdk_version(dist)
+        if version:
+            return version
+    return "unknown"
+
+
+def _openimc_git_commit():
+    """Commit of a source checkout (with "-dirty" for local edits), else None."""
+    import subprocess
+
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return None
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        if not commit:
+            return None
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=repo, capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        return commit + ("-dirty" if dirty else "")
+    except Exception:
+        return None
+
+
+_SCALING_LABELS = {
+    "None (no scaling)": "none",
+    "Z-score": "zscore",
+    "MAD (Median Absolute Deviation)": "mad",
+}
+
+
+def _pct_field_name(clustering_scaling) -> str:
+    """Name of the "fraction of cells above the centre" statistic, chosen so
+    it cannot be read as marker positivity."""
+    return {"zscore": "pct_above_mean", "mad": "pct_above_median"}.get(clustering_scaling, "pct_above_zero")
+
+
+# Shared description of the statistics fields sent for each feature.
+_STATS_FIELD_NOTE = (
+    "z_across_clusters standardises this cluster's mean against the other clusters' means "
+    "(bounded by about sqrt(number of clusters)); effect_size_d is the cell-level "
+    "standardised mean difference versus all other cells; auroc separates this cluster's "
+    "cells from all others. top_up lists only features above the cluster average "
+    "(z_across_clusters > 0) and top_down only features below it."
+)
+
+
+def _describe_value_scale(clustering_scaling, extraction_method) -> str:
+    """Plain-language description of the values sent to the model.
+
+    The statistics are computed on the matrix used for clustering, so any
+    clustering scaling applies on top of the feature-extraction transform.
+    """
+    if extraction_method == "arcsinh":
+        base = "arcsinh-transformed intensities"
+    elif extraction_method == "none":
+        base = "intensities without arcsinh transformation"
+    elif extraction_method in (None, ""):
+        base = "intensities (whether they were arcsinh-transformed is not recorded)"
+    else:
+        base = f"intensities transformed with '{extraction_method}'"
+    pct = _pct_field_name(clustering_scaling)
+    if clustering_scaling == "zscore":
+        text = (
+            f"Values are {base}, then z-score scaled per feature across all cells "
+            "(0 = mean of all cells; units are standard deviations). Higher = more expression. "
+            f"{pct} is the fraction of cells above the all-cell mean, not marker positivity. "
+            "logFC compares scaled means and is unreliable; prefer effect_size_d and auroc."
+        )
+    elif clustering_scaling == "mad":
+        text = (
+            f"Values are {base}, then scaled per feature by median and MAD across all cells "
+            "(0 = median of all cells). Higher = more expression. "
+            f"{pct} is the fraction of cells above the all-cell median, not marker positivity. "
+            "logFC compares scaled means and is unreliable; prefer effect_size_d and auroc."
+        )
+    elif clustering_scaling == "none":
+        text = (
+            f"Values are {base}, not rescaled. Higher = more expression. "
+            f"{pct} is the fraction of cells with a value above 0, which is not a calibrated "
+            "positivity threshold."
+        )
+    else:
+        text = (
+            f"Values are {base}; any per-feature scaling applied before clustering is not recorded. "
+            f"Higher = more expression. {pct} is the fraction of cells with a value above 0, "
+            "which may not mean marker positivity."
+        )
+    return text + " " + _STATS_FIELD_NOTE
+
+
+def _json_safe(value):
+    try:
+        return json.loads(json.dumps(value, default=str))
+    except Exception:
+        return str(value)
+
+
+def _build_llm_run_provenance(*, provider_key: str, base_url: str, model_requested: str,
+                              effort: str, system_prompt_mode: str, system_prompt: str,
+                              feature_mode: str, top_k_intensity, top_k_morphometric,
+                              context_entered: str, context_sent: str, normalization,
+                              clustering_scaling=None, value_semantics: str = "",
+                              clustering=None, workspace_id: str = "",
+                              max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+                              parallel_requests=None) -> dict:
+    """Settings that produced an LLM phenotype suggestion, for methods reporting."""
+    import uuid
+    from datetime import datetime, timezone
+
+    spec = LLM_PROVIDERS[provider_key]
+    return {
+        "run_id": uuid.uuid4().hex[:12],
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "openimc_version": _openimc_version(),
+        "openimc_git_commit": _openimc_git_commit(),
+        "provider": provider_key,
+        "provider_label": spec.label,
+        "provider_sdk": spec.package,
+        "provider_sdk_version": llm_sdk_version(spec.package),
+        "base_url": base_url or None,
+        "model_requested": model_requested,
+        "effort": effort or None,
+        "system_prompt_mode": system_prompt_mode,
+        "system_prompt": system_prompt,
+        "feature_mode": feature_mode,
+        "top_k_intensity": top_k_intensity,
+        "top_k_morphometric": top_k_morphometric,
+        "context_entered": context_entered,
+        "context_sent": context_sent,
+        "normalization": normalization,
+        "clustering_scaling": clustering_scaling,
+        "value_semantics": value_semantics,
+        "clustering": _json_safe(clustering) if clustering else None,
+        "anthropic_workspace_id": workspace_id or None,
+        "max_output_tokens_requested": max_output_tokens,
+        "parallel_requests": parallel_requests,
+    }
+
+
+class _LLMModelListThread(QtCore.QThread):
+    """Lists a provider's models off the GUI thread."""
+
+    listed = QtCore.pyqtSignal(str, object)
+    failed = QtCore.pyqtSignal(str, str)
+
+    def __init__(self, provider):
+        super().__init__()
+        self._provider = provider
+
+    def run(self):
+        try:
+            models = self._provider.list_models()
+        except LLMProviderError as exc:
+            self.failed.emit(self._provider.key, str(exc))
+        except Exception as exc:  # pragma: no cover - defensive
+            self.failed.emit(self._provider.key, f"{type(exc).__name__}: {exc}")
+        else:
+            self.listed.emit(self._provider.key, models)
+
+
 class PhenotypeSuggestionDialog(QtWidgets.QDialog):
     def __init__(self, parent_dialog: 'CellClusteringDialog', cluster_ids, apply_callback, cache_dict=None, normalization_config=None, parent=None):
         super().__init__(parent or parent_dialog)
@@ -11340,43 +11597,86 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
 
+        self._llm_prefs = _load_llm_preferences()
+        self._providers_cache = {}  # provider key -> provider instance (holds listed models)
+        self._model_list_thread = None
+
+        # Provider selection
+        self.provider_combo = QtWidgets.QComboBox()
+        for spec in LLM_PROVIDERS.values():
+            self.provider_combo.addItem(spec.label, spec.key)
+        form.addRow("Provider:", self.provider_combo)
+
+        # Custom base URL (OpenAI-compatible endpoints only)
+        self.base_url_edit = QtWidgets.QLineEdit()
+        self.base_url_edit.setPlaceholderText("e.g., https://llm.example.edu/v1 or http://localhost:11434/v1")
+        self._base_url_label = QtWidgets.QLabel("Base URL:")
+        form.addRow(self._base_url_label, self.base_url_edit)
+
         self.api_key_edit = QtWidgets.QLineEdit()
         self.api_key_edit.setEchoMode(QtWidgets.QLineEdit.Password)
-        self.api_key_edit.setPlaceholderText("sk-... OpenAI API Key")
-        form.addRow("OpenAI API Key:", self.api_key_edit)
+        self._api_key_label = QtWidgets.QLabel("API key:")
+        form.addRow(self._api_key_label, self.api_key_edit)
 
-        api_key_note = QtWidgets.QLabel(
-            "The key is used only for this dialog session and is not saved by OpenIMC."
+        self._api_key_note = QtWidgets.QLabel()
+        self._api_key_note.setWordWrap(True)
+        self._api_key_note.setStyleSheet("QLabel { color: #666; font-size: 9pt; }")
+        form.addRow("", self._api_key_note)
+
+        # Anthropic workspace ID, needed only for organization-level API keys
+        # that are not scoped to a workspace.
+        self.workspace_id_edit = QtWidgets.QLineEdit()
+        self.workspace_id_edit.setPlaceholderText(
+            f"Optional: only for keys not scoped to a workspace (or set {ANTHROPIC_WORKSPACE_ENV_VAR})"
         )
-        api_key_note.setWordWrap(True)
-        api_key_note.setStyleSheet("QLabel { color: #666; font-size: 9pt; }")
-        form.addRow("", api_key_note)
+        self.workspace_id_edit.setToolTip(
+            "Sent as the anthropic-workspace-id header. Leave blank for keys created inside a workspace."
+        )
+        self._workspace_id_label = QtWidgets.QLabel("Workspace ID:")
+        form.addRow(self._workspace_id_label, self.workspace_id_edit)
 
         self.context_edit = QtWidgets.QLineEdit()
         self.context_edit.setPlaceholderText("e.g., human colorectal cancer (optional)")
         form.addRow("Cohort/tissue context:", self.context_edit)
 
+        # Model: editable so any model ID can be typed; "Refresh" lists the
+        # models the provider currently offers to this API key.
         self.model_combo = QtWidgets.QComboBox()
-        self.model_combo.addItems(["gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-4.1", "gpt-5.2"])
-        self.model_combo.setCurrentText("gpt-5.2")  # Set gpt-5.2 as default
-        form.addRow("Model:", self.model_combo)
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        self.model_combo.lineEdit().setPlaceholderText("Type a model ID or click Refresh models")
+        self.model_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.refresh_models_btn = QtWidgets.QPushButton("Refresh models")
+        self.refresh_models_btn.setToolTip("List the models available to this API key from the provider")
+        self.refresh_models_btn.clicked.connect(self._refresh_models)
+        model_row = QtWidgets.QWidget()
+        model_row_layout = QtWidgets.QHBoxLayout(model_row)
+        model_row_layout.setContentsMargins(0, 0, 0, 0)
+        model_row_layout.addWidget(self.model_combo, 1)
+        model_row_layout.addWidget(self.refresh_models_btn)
+        form.addRow("Model:", model_row)
 
-        # Reasoning level dropdown (only visible for gpt-5.2)
-        self.reasoning_combo = QtWidgets.QComboBox()
-        self.reasoning_combo.addItems(["none", "low", "medium", "high"])
-        self.reasoning_combo.setCurrentText("none")  # Set none as default
-        # Create a container widget that includes both label and combo for proper hiding
-        # This ensures both the label and dropdown are hidden/shown together
-        self._reasoning_container = QtWidgets.QWidget()
-        reasoning_container_layout = QtWidgets.QHBoxLayout(self._reasoning_container)
-        reasoning_container_layout.setContentsMargins(0, 0, 0, 0)
-        reasoning_label = QtWidgets.QLabel("Reasoning level:")
-        reasoning_container_layout.addWidget(reasoning_label)
-        reasoning_container_layout.addWidget(self.reasoning_combo)
-        reasoning_container_layout.addStretch()
-        # Add as a row with empty label since we include the label in the container
-        form.addRow("", self._reasoning_container)
-        self._reasoning_container.hide()  # Hidden by default
+        self._model_status = QtWidgets.QLabel()
+        self._model_status.setWordWrap(True)
+        self._model_status.setStyleSheet("QLabel { color: #666; font-size: 9pt; }")
+        form.addRow("", self._model_status)
+
+        # Effort / reasoning / thinking level. First entry omits the setting.
+        self.effort_combo = QtWidgets.QComboBox()
+        self.effort_combo.setEditable(True)
+        self.effort_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        form.addRow("Effort level:", self.effort_combo)
+        self._effort_note = QtWidgets.QLabel()
+        self._effort_note.setWordWrap(True)
+        self._effort_note.setStyleSheet("QLabel { color: #666; font-size: 9pt; }")
+        form.addRow("", self._effort_note)
+
+        self.provider_combo.currentIndexChanged.connect(lambda _i: self._on_provider_changed())
+        self.model_combo.currentTextChanged.connect(lambda _t: self._update_effort_options())
+        saved_provider = self._llm_prefs.get("provider", "openai")
+        idx = self.provider_combo.findData(saved_provider)
+        self.provider_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._on_provider_changed()
 
         # System prompt selection (fine vs broad cell types)
         self.system_prompt_combo = QtWidgets.QComboBox()
@@ -11409,6 +11709,15 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         kmorph_layout.addWidget(self.k_morpho_spin)
         form.addRow("Top-K morphometric:", self._k_morpho_row)
 
+        self.parallel_spin = QtWidgets.QSpinBox()
+        self.parallel_spin.setRange(1, 10)
+        self.parallel_spin.setValue(_LLM_DEFAULT_PARALLEL_REQUESTS)
+        self.parallel_spin.setToolTip(
+            "How many clusters are sent to the provider at once. Lower this for "
+            "free-tier keys with small per-minute token limits."
+        )
+        form.addRow("Parallel requests:", self.parallel_spin)
+
         # Default visibility
         def _update_feature_mode():
             mode = self.feature_mode_combo.currentText()
@@ -11425,16 +11734,6 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         # Default to Both
         self.feature_mode_combo.setCurrentText("Both")
         _update_feature_mode()
-
-        # Update reasoning level visibility when model changes
-        def _update_reasoning_visibility():
-            model = self.model_combo.currentText()
-            if model == "gpt-5.2":
-                self._reasoning_container.show()
-            else:
-                self._reasoning_container.hide()
-        self.model_combo.currentTextChanged.connect(lambda _t: _update_reasoning_visibility())
-        _update_reasoning_visibility()  # Set initial state
 
         layout.addLayout(form)
 
@@ -11481,6 +11780,7 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         
         # Initialize suggestions dict - will be populated from cache or new results
         self._suggestions = {}  # cluster_id -> parsed json
+        self._failures = {}  # cluster_id -> {'error', 'provenance'} from the last run
         
         # Check for cached results and display them immediately
         self._check_and_display_cached_results()
@@ -11494,8 +11794,10 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
             self._save_results_to_cache(self._suggestions)
         
         # Automatically apply suggestions when closing if they exist
-        # This ensures annotations persist even if user doesn't click "Apply Names"
-        if self._suggestions:
+        # This ensures annotations persist even if user doesn't click "Apply Names".
+        # Skipped when the results come from different runs, so names from
+        # different models or settings are never applied together silently.
+        if self._suggestions and len(_distinct_run_ids(self._suggestions.values())) <= 1:
             display_name_map = {}
             backend_name_map = {}
             # Prefer user-selected guess when available, otherwise use first suggestion
@@ -11535,6 +11837,228 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 self._apply_callback(display_name_map, backend_name_map)
         
         event.accept()
+
+    # ------------------------------------------------------------------ #
+    # Provider / model / effort selection
+    # ------------------------------------------------------------------ #
+
+    def _current_provider_key(self) -> str:
+        return self.provider_combo.currentData() or "openai"
+
+    def _get_provider(self):
+        """Return a provider instance for the current settings, reusing the one
+        that holds listed models when the credentials have not changed."""
+        key = self._current_provider_key()
+        api_key = self.api_key_edit.text().strip()
+        base_url = self.base_url_edit.text().strip() if LLM_PROVIDERS[key].uses_base_url else ""
+        workspace_id = self._workspace_id()
+        cached = self._providers_cache.get(key)
+        if (cached is not None and cached.api_key == api_key and cached.base_url == base_url
+                and cached.workspace_id == workspace_id):
+            return cached
+        provider = create_llm_provider(key, api_key=api_key, base_url=base_url, workspace_id=workspace_id)
+        self._providers_cache[key] = provider
+        return provider
+
+    def _workspace_id(self) -> str:
+        if not LLM_PROVIDERS[self._current_provider_key()].uses_workspace_id:
+            return ""
+        return self.workspace_id_edit.text().strip()
+
+    def _on_provider_changed(self):
+        key = self._current_provider_key()
+        spec = LLM_PROVIDERS[key]
+        self._base_url_label.setVisible(spec.uses_base_url)
+        self.base_url_edit.setVisible(spec.uses_base_url)
+        if spec.uses_base_url and not self.base_url_edit.text():
+            self.base_url_edit.setText(self._llm_prefs.get("base_url", ""))
+        self._workspace_id_label.setVisible(spec.uses_workspace_id)
+        self.workspace_id_edit.setVisible(spec.uses_workspace_id)
+        if spec.uses_workspace_id and not self.workspace_id_edit.text():
+            self.workspace_id_edit.setText(self._llm_prefs.get("anthropic_workspace_id", ""))
+
+        env_found = next((name for name in spec.env_vars if os.environ.get(name)), None)
+        if env_found:
+            self.api_key_edit.setPlaceholderText(f"Using {env_found} from the environment")
+        else:
+            self.api_key_edit.setPlaceholderText(
+                f"{spec.api_key_hint} {spec.label} API key" if spec.api_key_required
+                else "Optional, if the endpoint requires one"
+            )
+        env_hint = ""
+        if spec.env_vars:
+            env_hint = " Leave blank to use " + " or ".join(spec.env_vars) + " from the environment."
+        self._api_key_note.setText(
+            "The key is used only for this dialog session and is not saved by OpenIMC." + env_hint
+        )
+
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        provider = self._providers_cache.get(key)
+        listed = sorted(provider._model_cache.values(), key=lambda m: m.id) if provider else []
+        for info in listed:
+            self.model_combo.addItem(info.label, info.id)
+        saved_model = (self._llm_prefs.get("models") or {}).get(key, "")
+        self._set_model_text(saved_model)
+        self.model_combo.blockSignals(False)
+        if listed:
+            self._model_status.setText(f"{len(listed)} models listed by {spec.label}.")
+        else:
+            self._model_status.setText(
+                "Click Refresh models to list the models available to your key, or type a model ID."
+            )
+        self._update_effort_options()
+
+    def _set_model_text(self, model_id: str):
+        idx = self.model_combo.findData(model_id) if model_id else -1
+        if idx >= 0:
+            self.model_combo.setCurrentIndex(idx)
+        else:
+            self.model_combo.setCurrentIndex(-1)
+            self.model_combo.setEditText(model_id or "")
+
+    def _selected_model_id(self) -> str:
+        idx = self.model_combo.currentIndex()
+        text = self.model_combo.currentText().strip()
+        if idx >= 0 and text == self.model_combo.itemText(idx):
+            return str(self.model_combo.itemData(idx) or text)
+        return text
+
+    def _refresh_models(self):
+        if self._model_list_thread is not None and self._model_list_thread.isRunning():
+            return
+        spec = LLM_PROVIDERS[self._current_provider_key()]
+        try:
+            provider = self._get_provider()
+        except LLMProviderError as exc:
+            self._model_status.setText(str(exc))
+            return
+        self.refresh_models_btn.setEnabled(False)
+        self._model_status.setText(f"Listing models from {spec.label}...")
+        thread = _LLMModelListThread(provider)
+        thread.listed.connect(self._on_models_listed)
+        thread.failed.connect(self._on_models_list_failed)
+        thread.finished.connect(lambda: self.refresh_models_btn.setEnabled(True))
+        _ACTIVE_LLM_THREADS.add(thread)
+        thread.finished.connect(lambda t=thread: _ACTIVE_LLM_THREADS.discard(t))
+        self._model_list_thread = thread
+        thread.start()
+
+    def _on_models_listed(self, provider_key: str, models):
+        if provider_key != self._current_provider_key():
+            return
+        current = self._selected_model_id()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        for info in models:
+            self.model_combo.addItem(info.label, info.id)
+        self._set_model_text(current)
+        self.model_combo.blockSignals(False)
+        spec = LLM_PROVIDERS[provider_key]
+        self._model_status.setText(
+            f"{len(models)} models listed by {spec.label}." if models
+            else f"{spec.label} listed no models. You can still type a model ID."
+        )
+        self._update_effort_options()
+
+    def _on_models_list_failed(self, provider_key: str, message: str):
+        if provider_key == self._current_provider_key():
+            self._model_status.setText(f"Could not list models: {message}")
+
+    def _update_effort_options(self):
+        key = self._current_provider_key()
+        spec = LLM_PROVIDERS[key]
+        provider = self._providers_cache.get(key)
+        if provider is None:
+            try:
+                provider = self._get_provider()
+            except LLMProviderError:
+                provider = None
+        model_id = self._selected_model_id()
+        previous = self._selected_effort() if self.effort_combo.count() else (
+            (self._llm_prefs.get("efforts") or {}).get(key, "")
+        )
+        levels = provider.effort_levels_for(model_id) if provider else []
+        reported = provider.effort_levels_reported(model_id) if provider else False
+        info = provider._model_cache.get(model_id) if provider else None
+
+        self.effort_combo.blockSignals(True)
+        self.effort_combo.clear()
+        self.effort_combo.addItem(_EFFORT_DEFAULT_LABEL, EFFORT_DEFAULT)
+        for level in levels:
+            self.effort_combo.addItem(level, level)
+        idx = self.effort_combo.findData(previous)
+        if idx >= 0:
+            self.effort_combo.setCurrentIndex(idx)
+        elif previous:
+            self.effort_combo.setEditText(previous)
+        else:
+            self.effort_combo.setCurrentIndex(0)
+        self.effort_combo.blockSignals(False)
+
+        if reported:
+            note = f"Levels reported by {spec.label} for this model."
+        elif info is not None and info.supports_effort is False:
+            note = f"{spec.label} reports no effort or thinking setting for this model."
+        elif levels:
+            note = (
+                f"Levels known to the installed '{spec.package}' package. {spec.label} does not report "
+                "which ones each model accepts; a level the model does not support returns an error."
+            )
+        else:
+            note = "Type a level if the model accepts one."
+        self._effort_note.setText(note)
+
+    def _selected_effort(self) -> str:
+        idx = self.effort_combo.currentIndex()
+        text = self.effort_combo.currentText().strip()
+        if idx >= 0 and text == self.effort_combo.itemText(idx):
+            return str(self.effort_combo.itemData(idx) or "")
+        if text == _EFFORT_DEFAULT_LABEL:
+            return EFFORT_DEFAULT
+        return text
+
+    def _extraction_normalization(self):
+        """Transform applied at feature extraction ('arcsinh', 'none'), or None
+        when not recorded (e.g. features loaded from a file)."""
+        if isinstance(self.normalization_config, dict):
+            return self.normalization_config.get('method') or 'none'
+        return None
+
+    def _clustering_scaling(self):
+        """Per-feature scaling of the clustering matrix ('none', 'zscore',
+        'mad'), or None when unknown."""
+        params = getattr(self._parent_dialog, 'last_clustering_params', None) or {}
+        scaling = params.get('scaling_method')
+        if scaling:
+            return scaling
+        text = getattr(self._parent_dialog, 'clustering_scaling_method', None)
+        return _SCALING_LABELS.get(text, text) if text else None
+
+    def _clustering_provenance(self):
+        """Settings of the clustering run whose clusters are annotated."""
+        params = getattr(self._parent_dialog, 'last_clustering_params', None)
+        if not params:
+            return None
+        info = dict(params)
+        info.setdefault('method', getattr(self._parent_dialog, 'last_clustering_method', None))
+        columns = getattr(self._parent_dialog, 'clustered_data', None)
+        if columns is not None:
+            info['clustering_columns'] = [c for c in columns.columns if c != 'cluster']
+        return info
+
+    def _remember_llm_settings(self, provider_key: str, model_id: str, effort: str, base_url: str):
+        prefs = dict(self._llm_prefs)
+        prefs["provider"] = provider_key
+        prefs.setdefault("models", {})[provider_key] = model_id
+        prefs.setdefault("efforts", {})[provider_key] = effort
+        if LLM_PROVIDERS[provider_key].uses_base_url:
+            prefs["base_url"] = base_url
+        if LLM_PROVIDERS[provider_key].uses_workspace_id:
+            # A workspace ID is an identifier, not a credential.
+            prefs["anthropic_workspace_id"] = self._workspace_id()
+        self._llm_prefs = prefs
+        _save_llm_preferences(prefs)
 
     def _reset_progress_bar(self):
         """Reset the progress bar to its default state."""
@@ -11576,6 +12100,13 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 self._parent_dialog.llm_phenotype_cache = {}
             self._parent_dialog.llm_phenotype_cache.update(cache_update)
     
+    def _remove_from_cache(self, cid_int: int):
+        """Drop a cluster's cached result (e.g. after a later run failed)."""
+        for cache in (self._cache_dict, getattr(self._parent_dialog, 'llm_phenotype_cache', None)):
+            if isinstance(cache, dict):
+                for key in (cid_int, str(cid_int)):
+                    cache.pop(key, None)
+
     def _check_and_display_cached_results(self):
         """Check if we have cached results for the current cluster set and display them."""
         # Ensure _cache_dict is properly initialized
@@ -11667,17 +12198,36 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
 
     def _export_llm_results(self):
         """Export LLM results to a JSON file."""
-        if not self._suggestions:
+        if not self._suggestions and not self._failures:
             QtWidgets.QMessageBox.warning(self, "No Results", "No LLM results available to export.")
             return
         
-        # Prepare export data - convert integer keys to strings for JSON compatibility
+        # Prepare export data - convert integer keys to strings for JSON compatibility.
+        # Failed clusters from the last run are included with their error and
+        # provenance unless an earlier run succeeded for them.
         export_data = {}
+        for cid_int, failure in self._failures.items():
+            if cid_int not in self._suggestions:
+                export_data[str(cid_int)] = dict(failure, cluster_id=str(cid_int))
         for cid_int, result in self._suggestions.items():
             # Convert cluster_id to string for JSON export
             export_result = result.copy()
             export_result['cluster_id'] = str(cid_int)
             export_data[str(cid_int)] = export_result
+
+        run_ids = _distinct_run_ids(export_data.values())
+        if len(run_ids) > 1:
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "Results From Different Runs",
+                f"These results come from {len(run_ids)} different runs, which may have used "
+                "different providers, models or settings (see each cluster's provenance). "
+                "Re-run all clusters for a consistent set.\n\nExport anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No,
+            )
+            if answer != QtWidgets.QMessageBox.Yes:
+                return
         
         # Open file dialog to select save location
         file_path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -11709,46 +12259,81 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     f"Failed to export LLM results:\n{str(e)}"
                 )
 
-    def _process_single_cluster(self, cid, api_key, stats_per_cluster, k_int, context_str, model_name):
-        """Process a single cluster with LLM API call. Used as worker function for ThreadPoolExecutor."""
+    def _process_single_cluster(self, cid, provider, stats_per_cluster, k_int, context_str,
+                                model_name, effort, run_provenance):
+        """Process a single cluster with LLM API call. Used as worker function for ThreadPoolExecutor.
+
+        Returns ``(cluster_id, result)``. A failed cluster's result has an
+        ``error`` key and still carries ``provenance``.
+        """
+        import random
         import time
-        
+
         cid_int = int(cid)
-        max_retries = 3  # Maximum number of retries for timeout/connection errors
-        retry_delay = 2  # Initial delay between retries (seconds)
-        
-        for attempt in range(max_retries):
+        max_attempts = 4  # attempts for temporary errors (rate limits, 5xx, timeouts)
+        retry_delay = 2.0  # initial delay between attempts (seconds), doubled each time
+        payload = self._build_prompt_payload(
+            cid, stats_per_cluster.get(cid, {}), k_int, context_str,
+            system_prompt=run_provenance['system_prompt'],
+            semantics=run_provenance.get('value_semantics') or None,
+        )
+        provenance = dict(run_provenance)
+        provenance['user_prompt'] = payload['user']
+        provenance['json_repair_retry'] = False
+
+        def failed(message, category=None):
+            provenance['error_category'] = category
+            return (cid_int, {'cluster_id': str(cid_int), 'status': 'failed',
+                              'error': message, 'provenance': provenance})
+
+        for attempt in range(max_attempts):
+            provenance['attempts'] = attempt + 1
             try:
-                payload = self._build_prompt_payload(cid, stats_per_cluster.get(cid, {}), k_int, context_str)
-                payload['model'] = model_name
-                # Validate payload before sending
-                suggestion = self._call_openai(api_key, payload)
-                # Validate JSON
-                obj = self._validate_json(suggestion, cid)
+                request = LLMRequest(
+                    model=model_name,
+                    system_prompt=payload['system'],
+                    user_prompt=payload['user'],
+                    effort=effort,
+                    max_output_tokens=run_provenance.get('max_output_tokens_requested') or DEFAULT_MAX_OUTPUT_TOKENS,
+                )
+                response = provider.generate(request)
+                obj = self._validate_json(response.text, cid)
                 if obj is None:
-                    # One retry with repair instruction
-                    suggestion = self._call_openai(api_key, payload, repair=True)
-                    obj = self._validate_json(suggestion, cid)
+                    # One retry with a repair instruction; record what was sent.
+                    provenance['json_repair_retry'] = True
+                    provenance['raw_response_text_before_repair'] = response.text
+                    request.system_prompt = payload['system'] + " " + _JSON_REPAIR_INSTRUCTION
+                    provenance['system_prompt_sent'] = request.system_prompt
+                    response = provider.generate(request)
+                    obj = self._validate_json(response.text, cid)
+                provenance.update({
+                    'model_reported': response.model_reported,
+                    'response_id': response.response_id,
+                    'stop_reason': response.stop_reason,
+                    'usage': response.usage,
+                    'request_settings': response.request_settings,
+                    'raw_response_text': response.text,
+                })
                 if obj is not None:
-                    # Return with consistent integer keys
+                    obj['provenance'] = provenance
                     return (cid_int, obj)
-                return (cid_int, None)
-            except Exception as e:
-                error_msg = str(e).lower()
-                is_timeout = "timeout" in error_msg or "timed out" in error_msg
-                is_connection = "connection" in error_msg or "network" in error_msg
-                
-                # Retry for timeout/connection errors, but not for other errors (auth, rate limit, etc.)
-                if (is_timeout or is_connection) and attempt < max_retries - 1:
-                    wait_time = retry_delay * (2 ** attempt)  # Exponential backoff
-                    time.sleep(wait_time)
+                return failed('The model did not return valid JSON.', 'invalid_json')
+            except LLMProviderError as e:
+                # Temporary failures (rate limits, overloaded servers, timeouts)
+                # are retried with exponential backoff and jitter.
+                if e.retryable and attempt < max_attempts - 1:
+                    wait = retry_delay * (2 ** attempt) * (0.75 + random.random() * 0.5)
+                    if e.retry_after is not None:
+                        # Honour the delay the provider asked for (e.g. a
+                        # free-tier per-minute token limit), plus a little slack.
+                        wait = max(wait, e.retry_after + 1.0)
+                    time.sleep(min(wait, _LLM_MAX_RETRY_WAIT_SECONDS))
                     continue
-                else:
-                    # Return error information for this cluster (no more retries or non-retryable error)
-                    return (cid_int, {'error': str(e)})
-        
-        # Should not reach here, but just in case
-        return (cid_int, {'error': 'Max retries exceeded'})
+                return failed(str(e), e.category)
+            except Exception as e:
+                return failed(str(e), 'other')
+
+        return failed('Max retries exceeded', 'other')
 
     def _run(self):
         # Disable the run button to prevent multiple clicks
@@ -11763,26 +12348,78 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         QtWidgets.QApplication.processEvents()  # Force UI update
         
         try:
+            provider_key = self._current_provider_key()
+            spec = LLM_PROVIDERS[provider_key]
             api_key = self.api_key_edit.text().strip()
-            if not api_key:
+            base_url = self.base_url_edit.text().strip() if spec.uses_base_url else ""
+            if spec.api_key_required and not api_key and not any(os.environ.get(v) for v in spec.env_vars):
                 self._reset_progress_bar()
-                QtWidgets.QMessageBox.warning(self, "API Key Required", "Please enter an OpenAI API key.")
+                QtWidgets.QMessageBox.warning(
+                    self, "API Key Required", f"Please enter a {spec.label} API key."
+                )
+                return
+            if spec.uses_base_url and not base_url:
+                self._reset_progress_bar()
+                QtWidgets.QMessageBox.warning(
+                    self, "Base URL Required", "Please enter the endpoint's base URL."
+                )
+                return
+            model_name = self._selected_model_id()
+            if not model_name:
+                self._reset_progress_bar()
+                QtWidgets.QMessageBox.warning(
+                    self, "Model Required",
+                    "Please choose a model (click Refresh models) or type a model ID."
+                )
                 return
             if self._parent_dialog.clustered_data is None:
                 self._reset_progress_bar()
                 QtWidgets.QMessageBox.warning(self, "No Clusters", "Run clustering first.")
                 return
-            
+
+            effort = self._selected_effort()
+            try:
+                provider = self._get_provider()
+            except LLMProviderError as exc:
+                self._reset_progress_bar()
+                QtWidgets.QMessageBox.warning(self, "LLM Provider", str(exc))
+                return
+            self._remember_llm_settings(provider_key, model_name, effort, base_url)
+
             mode = self.feature_mode_combo.currentText()
             k_int = self.k_int_spin.value()
             k_morpho = self.k_morpho_spin.value()
-            model_name = self.model_combo.currentText()
-            context_str = self.context_edit.text().strip() or "IMC panel of single cells"
+            raw_context = self.context_edit.text().strip()
+            context_str = raw_context or "IMC panel of single cells"
+            normalization_method = self._extraction_normalization()
+            clustering_scaling = self._clustering_scaling()
+            run_provenance = _build_llm_run_provenance(
+                provider_key=provider_key,
+                base_url=base_url,
+                model_requested=model_name,
+                effort=effort,
+                system_prompt_mode=self.system_prompt_combo.currentText(),
+                system_prompt=self._system_prompt_text(),
+                feature_mode=mode,
+                top_k_intensity=k_int if mode != "Morphometrics only" else None,
+                top_k_morphometric=k_morpho if mode != "Markers only" else None,
+                context_entered=raw_context,
+                context_sent=context_str,
+                normalization=normalization_method,
+                clustering_scaling=clustering_scaling,
+                value_semantics=_describe_value_scale(clustering_scaling, normalization_method),
+                clustering=self._clustering_provenance(),
+                workspace_id=self._workspace_id(),
+                parallel_requests=self.parallel_spin.value(),
+            )
             
             # Use k_int as the K parameter for consistency
             self.progress.setFormat("Computing cluster statistics...")
             QtWidgets.QApplication.processEvents()
-            stats_per_cluster = self._compute_stats(self._parent_dialog.clustered_data, K=k_int, mode=mode, k_int=k_int, k_morpho=k_morpho)
+            stats_per_cluster = self._compute_stats(
+                self._parent_dialog.clustered_data, mode=mode, k_int=k_int, k_morpho=k_morpho,
+                pct_field=_pct_field_name(clustering_scaling),
+            )
             
             total = max(1, len(self._cluster_ids))
             self.progress.setRange(0, total)
@@ -11791,7 +12428,7 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
             QtWidgets.QApplication.processEvents()
             
             # Use ThreadPoolExecutor for parallel API calls (up to 10 concurrent requests)
-            max_workers = min(10, len(self._cluster_ids))
+            max_workers = max(1, min(self.parallel_spin.value(), len(self._cluster_ids)))
             results = {}
             completed_count = 0
             
@@ -11801,16 +12438,26 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 for cid in self._cluster_ids:
                     future = executor.submit(
                         self._process_single_cluster,
-                        cid, api_key, stats_per_cluster, k_int, context_str, model_name
+                        cid, provider, stats_per_cluster, k_int, context_str,
+                        model_name, effort, run_provenance
                     )
                     future_to_cid[future] = cid
                 
                 # Collect results as they complete (maintain order by processing in submission order)
-                # Use as_completed to process results as soon as they're ready, but track order
+                # Process results as soon as they are ready, then reorder below
                 results_dict = {}  # Temporary storage for results
                 
-                # Process completed futures
-                for future in as_completed(future_to_cid):
+                # Process completed futures. Poll with a short timeout so the
+                # GUI keeps repainting while requests (and retry waits) run.
+                pending = set(future_to_cid)
+                done_queue = []
+                while pending or done_queue:
+                    if not done_queue:
+                        done, pending = wait_futures(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                        done_queue.extend(done)
+                        QtWidgets.QApplication.processEvents()
+                        continue
+                    future = done_queue.pop()
                     try:
                         cid_int, obj = future.result()
                         results_dict[cid_int] = obj
@@ -11823,12 +12470,16 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                         cid = future_to_cid[future]
                         cid_int = int(cid)
                         # Store error in results_dict
-                        results_dict[cid_int] = {'error': str(e)}
+                        results_dict[cid_int] = {
+                            'cluster_id': str(cid_int), 'status': 'failed', 'error': str(e),
+                            'provenance': dict(run_provenance),
+                        }
                         completed_count += 1
                         self.progress.setValue(completed_count)
                         QtWidgets.QApplication.processEvents()
                 
                 # Now collect results in the original cluster order to maintain consistency
+                self._failures = {}
                 for cid in self._cluster_ids:
                     cid_int = int(cid)
                     if cid_int in results_dict:
@@ -11836,9 +12487,14 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                         if obj is not None and 'error' not in obj:
                             results[cid_int] = obj
                             self._suggestions[cid_int] = obj
+                            self._failures.pop(cid_int, None)
                         elif obj is not None and 'error' in obj:
-                            # Error will be shown to user after all processing completes
-                            pass
+                            # Kept for export; shown to the user after processing.
+                            # A failure replaces any earlier result for this
+                            # cluster so exports and names never mix runs.
+                            self._failures[cid_int] = obj
+                            self._suggestions.pop(cid_int, None)
+                            self._remove_from_cache(cid_int)
             
             # Track errors for user notification
             errors = []
@@ -11853,8 +12509,9 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 # Cache the results immediately (using integer keys consistently)
                 # This ensures cache persists even if dialog is closed without clicking "Apply Names"
                 self._save_results_to_cache(results)
-                self._render_choices(results)
-                self.apply_btn.setEnabled(True)
+            self._render_choices(results)
+            self.apply_btn.setEnabled(bool(results))
+            if results or self._failures:
                 self.export_btn.setEnabled(True)
                 self.export_btn.show()
             
@@ -11934,7 +12591,8 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 return dst
         return name
 
-    def _compute_stats(self, clustered_df: pd.DataFrame, K: int=None, mode: str="Both", k_int: int=5, k_morpho: int=5):
+    def _compute_stats(self, clustered_df: pd.DataFrame, K: int=None, mode: str="Both", k_int: int=5, k_morpho: int=5,
+                       pct_field: str = "pct_above_zero"):
         # Use K as default for k_int and k_morpho if not provided
         if K is not None:
             k_int = K
@@ -12006,14 +12664,26 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                         auroc[f] = np.nan
             else:
                 auroc[:] = np.nan
-            # pct_pos at threshold tau (0 by default on normalized scale)
+            # Fraction of cells above 0 (the all-cell mean/median when scaled)
             tau = 0.0
             out_cluster = clustered_df[clustered_df['cluster'] != cid]
             pct_pos_in = (in_cluster[work_cols] > tau).sum(axis=0) / max(1, len(in_cluster))
-            pct_pos_out = (out_cluster[work_cols] > tau).sum(axis=0) / max(1, len(out_cluster))
+            # Cell-level effect size: standardised mean difference (Cohen's d)
+            # of this cluster's cells versus all other cells.
+            n_in, n_out = len(in_cluster), len(out_cluster)
+            out_mean = out_cluster[work_cols].mean(axis=0)
+            if n_in > 1 and n_out > 1:
+                pooled_var = (
+                    (n_in - 1) * in_cluster[work_cols].var(axis=0)
+                    + (n_out - 1) * out_cluster[work_cols].var(axis=0)
+                ) / (n_in + n_out - 2)
+                effect_d = (in_mean - out_mean) / np.sqrt(pooled_var.replace(0, np.nan))
+            else:
+                effect_d = pd.Series(np.nan, index=work_cols)
 
-            # Ranking: by z-score only (descending)
-            ranked = z.sort_values(ascending=False).index.tolist()
+            # Ranking: by z across clusters. Up markers must be above the
+            # cluster average and down markers below it.
+            ranked = z[z > 0].sort_values(ascending=False).index.tolist()
             # Select counts based on mode
             if mode == 'Both':
                 # Split selection across intensity and morpho
@@ -12032,9 +12702,10 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     'marker': base,
                     'auroc': None if pd.isna(auroc[f]) else float(auroc[f]),
                     'logFC': None if pd.isna(logfc[f]) else float(logfc[f]),
-                    'z': None if pd.isna(z[f]) else float(z[f]),
+                    'z_across_clusters': None if pd.isna(z[f]) else float(z[f]),
+                    'effect_size_d': None if pd.isna(effect_d[f]) else float(effect_d[f]),
                     'mean': None if pd.isna(this_mean[f]) else float(this_mean[f]),
-                    'pct_pos': None if pd.isna(pct_pos_in[f]) else float(pct_pos_in[f]),
+                    pct_field: None if pd.isna(pct_pos_in[f]) else float(pct_pos_in[f]),
                     'within_min': None if pd.isna(in_min[f]) else float(in_min[f]),
                     'within_mean': None if pd.isna(in_mean[f]) else float(in_mean[f]),
                     'within_median': None if pd.isna(in_median[f]) else float(in_median[f]),
@@ -12042,7 +12713,7 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     'range_across_clusters': None if pd.isna(across_range[f]) else float(across_range[f])
                 })
             # Down markers: lowest z-scores — take bottom K as requested
-            down_ranked = z.sort_values(ascending=True).index.tolist()
+            down_ranked = z[z < 0].sort_values(ascending=True).index.tolist()
             if mode == 'Both':
                 down_int = [f for f in down_ranked if f in intensity_cols][:k_int]
                 down_morpho = [f for f in down_ranked if f in morpho_cols][:k_morpho]
@@ -12059,7 +12730,9 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     'marker': base,
                     'auroc': None if pd.isna(auroc[f]) else float(auroc[f]),
                     'logFC': None if pd.isna(logfc[f]) else float(logfc[f]),
-                    'z': None if pd.isna(z[f]) else float(z[f]),
+                    'z_across_clusters': None if pd.isna(z[f]) else float(z[f]),
+                    'effect_size_d': None if pd.isna(effect_d[f]) else float(effect_d[f]),
+                    pct_field: None if pd.isna(pct_pos_in[f]) else float(pct_pos_in[f]),
                     'within_min': None if pd.isna(in_min[f]) else float(in_min[f]),
                     'within_mean': None if pd.isna(in_mean[f]) else float(in_mean[f]),
                     'within_median': None if pd.isna(in_median[f]) else float(in_median[f]),
@@ -12124,7 +12797,8 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
 
         self.choices_layout.addStretch(1)
 
-    def _build_prompt_payload(self, cid, stat_obj, K: int, context_str: str):
+    def _system_prompt_text(self) -> str:
+        """System prompt for the selected mode, including the output schema."""
         # Select system prompt based on user choice
         prompt_type = self.system_prompt_combo.currentText()
         if "Broad" in prompt_type:
@@ -12163,22 +12837,19 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 "When feature_label_overrides are provided, prefer those user-supplied names over raw channel names. "
                 "Return valid JSON only and no prose/explanations."
             )
-        schema = {
-            "cluster_id": str(cid),
-            "phenotype_guesses": [ { "name": "", "rationale": "", "confidence": 0 } ],
-            "key_markers_positive": [],
-            "key_markers_negative": [],
-            "notes": ""
-        }
-        # Determine if arcsinh transformation was used during feature extraction
-        arcsinh_used = (self.normalization_config is not None and 
-                       self.normalization_config.get('method') == 'arcsinh')
-        
-        # Set semantics based on whether arcsinh transformation was applied
-        if arcsinh_used:
-            semantics = 'intensities are arcsinh-transformed; higher = more expression'
-        else:
-            semantics = 'intensities are raw values; higher = more expression'
+        return system_prompt + " Schema: " + json.dumps(_PHENOTYPE_OUTPUT_SCHEMA, indent=2)
+
+    def _build_prompt_payload(self, cid, stat_obj, K: int, context_str: str, system_prompt: Optional[str] = None,
+                              semantics: Optional[str] = None):
+        """Return the provider-neutral system and user prompt text for a cluster.
+
+        Pass ``system_prompt`` when calling from a worker thread so Qt widgets
+        are not read off the GUI thread.
+        """
+        # Describe the values honestly: the statistics come from the matrix
+        # used for clustering, including any per-feature scaling.
+        if semantics is None:
+            semantics = _describe_value_scale(self._clustering_scaling(), self._extraction_normalization())
         
         user_context = {
             'context': context_str,
@@ -12199,93 +12870,16 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     feature_label_overrides[col] = label
         if feature_label_overrides:
             user_context['feature_label_overrides'] = feature_label_overrides
-        # Build Responses API input structure
-        input_msgs = [
-            {
-                "role": "system",
-                "content": [
-                    {"type": "input_text", "text": system_prompt + " Schema: {\\n  \\\"cluster_id\\\": \\\"string\\\",\\n  \\\"phenotype_guesses\\\": [\\n    { \\\"name\\\": \\\"string\\\", \\\"rationale\\\": \\\"string\\\", \\\"confidence\\\": number }\\n  ],\\n  \\\"key_markers_positive\\\": [\\\"string\\\"],\\n  \\\"key_markers_negative\\\": [\\\"string\\\"],\\n  \\\"notes\\\": \\\"string\\\"\\n}"}
-                ]
-            },
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": json.dumps(user_context)}
-                ]
-            }
-        ]
         return {
-            'model': 'gpt-5',
-            'temperature': 0.1,
-            'max_tokens': 2000,
-            'input': input_msgs
+            'system': system_prompt if system_prompt is not None else self._system_prompt_text(),
+            'user': json.dumps(user_context),
         }
-
-    def _call_openai(self, api_key: str, payload: dict, repair: bool=False) -> str:
-        # Use OpenAI official SDK per developer guide
-        from openai import OpenAI
-        
-        # Increased timeout for LLM calls (120 seconds) - LLM responses can take time
-        client = OpenAI(api_key=api_key, timeout=120.0)
-        data = payload.copy()
-        # Append repair instruction as another system content block if needed
-        input_payload = data.get('input')
-        if repair and isinstance(input_payload, list):
-            input_payload = input_payload + [{"role": "system", "content": [{"type": "input_text", "text": "Return valid JSON only, no prose."}]}]
-        try:
-            pass
-        except Exception:
-            pass
-        # Responses API call
-        try:
-            model_name = data.get('model', 'gpt-5')
-            create_kwargs = {
-                'model': model_name,
-                'max_output_tokens': data.get('max_tokens', 2000),
-                'input': input_payload
-            }
-            # Only add reasoning parameter for gpt-5.2
-            if model_name == 'gpt-5.2':
-                reasoning_level = self.reasoning_combo.currentText()
-                if reasoning_level != 'none':
-                    create_kwargs['reasoning'] = {'effort': reasoning_level}
-            resp = client.responses.create(**create_kwargs)
-        except Exception as e:
-            error_msg = str(e)
-            
-            # Provide more specific error information
-            if "connection" in error_msg.lower() or "timeout" in error_msg.lower():
-                raise Exception(f"Connection error: {error_msg}. Please check your internet connection and try again.")
-            elif "api_key" in error_msg.lower() or "authentication" in error_msg.lower():
-                raise Exception(f"Authentication error: {error_msg}. Please check your API key.")
-            elif "rate_limit" in error_msg.lower():
-                raise Exception(f"Rate limit exceeded: {error_msg}. Please wait a moment and try again.")
-            elif "model" in error_msg.lower():
-                raise Exception(f"Model error: {error_msg}. Please try a different model.")
-            else:
-                raise Exception(f"OpenAI API error: {error_msg}")
-        # SDK v1.42+ provides output_text for assembled content
-        content = getattr(resp, 'output_text', None)
-        if not content:
-            try:
-                # Fallback: extract text from output items
-                pieces = []
-                for item in getattr(resp, 'output', []) or []:
-                    for block in item.get('content', []) or []:
-                        if block.get('type') in ('output_text', 'summary_text'):
-                            pieces.append(block.get('text', ''))
-                content = "\n".join([p for p in pieces if p]) or "{}"
-            except Exception:
-                content = "{}"
-        try:
-            pass
-        except Exception:
-            pass
-        return content
 
     def _validate_json(self, s: str, cid) -> dict:
         try:
-            obj = json.loads(s)
+            obj = _parse_json_object(s)
+            if obj is None:
+                return None
             # Basic schema checks
             if str(obj.get('cluster_id', '')) != str(cid):
                 obj['cluster_id'] = str(cid)

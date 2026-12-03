@@ -34,11 +34,17 @@ SENSITIVE_ENVIRONMENT_VARIABLES = (
     "HF_TOKEN",
     "HUGGING_FACE_HUB_TOKEN",
     "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_COMPATIBLE_API_KEY",
 )
 SECRET_PATTERNS = (
     re.compile(rb"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}"),
     re.compile(rb"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-)[A-Za-z0-9_-]{24,}"),
     re.compile(rb"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{32,}(?![A-Za-z0-9_-])"),
+    re.compile(rb"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{32,}"),
+    re.compile(rb"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"),
 )
 TEXT_FILE_SUFFIXES = {
     ".cfg",

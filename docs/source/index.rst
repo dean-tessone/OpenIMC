@@ -91,5 +91,6 @@ API Reference
    :caption: API Reference
 
    api_core
+   api_llm
    api_cli
 

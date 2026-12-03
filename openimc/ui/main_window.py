@@ -914,6 +914,9 @@ class MainWindow(QtWidgets.QMainWindow):
         
         # Feature extraction state
         self.feature_dataframe = None  # Store extracted features in memory
+        # Where the current feature table came from (file name, extraction
+        # output or saved state); recorded in analysis provenance.
+        self.feature_table_source = None
         self.batch_corrected_dataframe = None  # Store batch-corrected features in memory
         self.analysis_feature_set_preference = None
         self._analysis_feature_sync_in_progress = False
@@ -8339,6 +8342,9 @@ class MainWindow(QtWidgets.QMainWindow):
             
             # Store in memory
             self.feature_dataframe = combined_features
+            self.feature_table_source = (
+                f"feature extraction ({os.path.basename(output_path)})" if output_path else "feature extraction"
+            )
             
             # Update cluster mode availability after feature extraction
             self._update_cluster_mode_availability()
@@ -10060,6 +10066,7 @@ class MainWindow(QtWidgets.QMainWindow):
             
             # Store in memory
             self.feature_dataframe = df
+            self.feature_table_source = os.path.basename(file_path)
             self._set_analysis_feature_set_preference(self.analysis_feature_set_preference)
             
             # Update cluster mode availability after loading features
@@ -10119,6 +10126,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 if not dlg.use_current_radio.isChecked() and dlg.loaded_files:
                     # Features were loaded from files - store them as main feature dataframe
                     self.feature_dataframe = combined_df
+                    self.feature_table_source = ", ".join(
+                        os.path.basename(str(path)) for path in dlg.loaded_files
+                    ) or None
                     QtWidgets.QMessageBox.information(
                         self,
                         "Features Loaded",
@@ -11455,6 +11465,7 @@ class MainWindow(QtWidgets.QMainWindow):
         features = loaded_state.get("features", {})
         if "original" in features:
             self.feature_dataframe = features["original"]
+            self.feature_table_source = "saved state"
         if "batch_corrected" in features:
             self.batch_corrected_dataframe = features["batch_corrected"]
         
