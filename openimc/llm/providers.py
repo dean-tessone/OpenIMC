@@ -53,8 +53,14 @@ DEFAULT_MAX_OUTPUT_TOKENS = 16000
 ANTHROPIC_WORKSPACE_ENV_VAR = "ANTHROPIC_WORKSPACE_ID"
 
 # HTTP statuses google-genai retries (it does not retry unless asked to).
-_GEMINI_RETRY_STATUS_CODES = (408, 429, 500, 502, 503, 504)
+# 429 is left to the caller, which can honour the server's requested delay
+# (google-genai's own backoff ignores it).
+_GEMINI_RETRY_STATUS_CODES = (408, 500, 502, 503, 504)
 _GEMINI_RETRY_ATTEMPTS = 5
+# v1beta lists more models than v1 and supports thinking settings.
+_GEMINI_API_VERSION = "v1beta"
+# Phrases in a Gemini 400 meaning the model does not accept a system prompt.
+_GEMINI_NO_SYSTEM_PROMPT_MARKERS = ("developer instruction is not enabled", "system instruction is not")
 
 
 @dataclass(frozen=True)
@@ -150,10 +156,58 @@ class LLMProviderError(Exception):
     """A provider call failed. ``category`` is one of: auth, rate_limit,
     connection, model, refusal, incomplete, dependency, other."""
 
-    def __init__(self, message: str, category: str = "other", retryable: bool = False):
+    def __init__(self, message: str, category: str = "other", retryable: bool = False,
+                 retry_after: Optional[float] = None):
         super().__init__(message)
         self.category = category
         self.retryable = retryable
+        #: Seconds the provider asked the client to wait before retrying.
+        self.retry_after = retry_after
+
+
+def _parse_duration(value: Any) -> Optional[float]:
+    """Parse "23s", "1.5", "23.4s" or a number into seconds."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text.endswith("ms"):
+        try:
+            return float(text[:-2]) / 1000.0
+        except ValueError:
+            return None
+    if text.endswith("s"):
+        text = text[:-1]
+    try:
+        seconds = float(text)
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def _retry_after_from_headers(exc: Exception) -> Optional[float]:
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if not headers:
+        return None
+    try:
+        ms = headers.get("retry-after-ms")
+        if ms is not None:
+            return _parse_duration(f"{ms}ms")
+        return _parse_duration(headers.get("retry-after"))
+    except Exception:
+        return None
+
+
+def _retry_after_from_gemini(exc: Exception) -> Optional[float]:
+    """Read google.rpc.RetryInfo.retryDelay from a Gemini error body."""
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        details = (details.get("error") or details).get("details")
+    if not isinstance(details, list):
+        return None
+    for item in details:
+        if isinstance(item, dict) and "retryDelay" in item:
+            return _parse_duration(item["retryDelay"])
+    return None
 
 
 def sort_effort_levels(levels) -> List[str]:
@@ -260,13 +314,15 @@ def _translate_openai_error(exc: Exception, label: str) -> LLMProviderError:
     if isinstance(exc, openai.NotFoundError):
         return LLMProviderError(f"{label} model or endpoint not found: {exc}", "model")
     if isinstance(exc, openai.RateLimitError):
-        return LLMProviderError(f"{label} rate limit or quota exceeded: {exc}", "rate_limit", retryable=True)
+        return LLMProviderError(f"{label} rate limit or quota exceeded: {exc}", "rate_limit", retryable=True,
+                                retry_after=_retry_after_from_headers(exc))
     if isinstance(exc, openai.BadRequestError):
         return LLMProviderError(f"{label} rejected the request: {exc}", "model")
     if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError)):
         return LLMProviderError(f"Could not reach {label}: {exc}", "connection", retryable=True)
     if isinstance(exc, openai.APIStatusError):
-        return LLMProviderError(f"{label} error ({exc.status_code}): {exc}", "other", retryable=exc.status_code >= 500)
+        return LLMProviderError(f"{label} error ({exc.status_code}): {exc}", "other", retryable=exc.status_code >= 500,
+                                retry_after=_retry_after_from_headers(exc))
     return LLMProviderError(f"{label} error: {exc}")
 
 
@@ -489,13 +545,15 @@ def _translate_anthropic_error(exc: Exception, label: str) -> LLMProviderError:
     if isinstance(exc, anthropic.NotFoundError):
         return LLMProviderError(f"{label} model not found: {exc}", "model")
     if isinstance(exc, anthropic.RateLimitError):
-        return LLMProviderError(f"{label} rate limit exceeded: {exc}", "rate_limit", retryable=True)
+        return LLMProviderError(f"{label} rate limit exceeded: {exc}", "rate_limit", retryable=True,
+                                retry_after=_retry_after_from_headers(exc))
     if isinstance(exc, anthropic.BadRequestError):
         return LLMProviderError(f"{label} rejected the request: {exc}", "model")
     if isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError)):
         return LLMProviderError(f"Could not reach {label}: {exc}", "connection", retryable=True)
     if isinstance(exc, anthropic.APIStatusError):
-        return LLMProviderError(f"{label} error ({exc.status_code}): {exc}", "other", retryable=exc.status_code >= 500)
+        return LLMProviderError(f"{label} error ({exc.status_code}): {exc}", "other", retryable=exc.status_code >= 500,
+                                retry_after=_retry_after_from_headers(exc))
     return LLMProviderError(f"{label} error: {exc}")
 
 
@@ -618,7 +676,8 @@ def _translate_gemini_error(exc: Exception, label: str) -> LLMProviderError:
         if code == 404:
             return LLMProviderError(f"{label} model not found: {exc}", "model")
         if code == 429:
-            return LLMProviderError(f"{label} rate limit or quota exceeded: {exc}", "rate_limit", retryable=True)
+            return LLMProviderError(f"{label} rate limit or quota exceeded: {exc}", "rate_limit", retryable=True,
+                                    retry_after=_retry_after_from_gemini(exc))
         if code == 400:
             return LLMProviderError(f"{label} rejected the request: {exc}", "model")
         return LLMProviderError(f"{label} error ({code}): {exc}", "other", retryable=code >= 500)
@@ -640,6 +699,7 @@ class GeminiProvider(BaseProvider):
                 raise _import_error(self.spec, exc)
             kwargs: Dict[str, Any] = {
                 "http_options": types.HttpOptions(
+                    api_version=_GEMINI_API_VERSION,
                     timeout=int(self.timeout * 1000),
                     retry_options=types.HttpRetryOptions(
                         attempts=_GEMINI_RETRY_ATTEMPTS,
@@ -690,23 +750,47 @@ class GeminiProvider(BaseProvider):
             ))
         return result
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Models found to reject a system prompt; their instructions are sent
+        # at the start of the user message instead.
+        self._no_system_prompt_models: set = set()
+
     def generate(self, request: LLMRequest) -> LLMResponse:
         from google.genai import types
 
         client = self._get_client()
         config_kwargs: Dict[str, Any] = {
-            "system_instruction": request.system_prompt,
             "max_output_tokens": request.max_output_tokens,
             "response_mime_type": "application/json",
         }
         if request.effort:
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=request.effort)
-        try:
-            resp = client.models.generate_content(
-                model=request.model,
-                contents=request.user_prompt,
-                config=types.GenerateContentConfig(**config_kwargs),
+
+        def call(inline_system: bool):
+            kwargs = dict(config_kwargs)
+            contents = request.user_prompt
+            if inline_system:
+                contents = f"{request.system_prompt}\n\n{request.user_prompt}"
+            else:
+                kwargs["system_instruction"] = request.system_prompt
+            return client.models.generate_content(
+                model=request.model, contents=contents, config=types.GenerateContentConfig(**kwargs),
             )
+
+        inline_system = request.model in self._no_system_prompt_models
+        try:
+            try:
+                resp = call(inline_system)
+            except Exception as exc:
+                message = str(exc).lower()
+                if inline_system or not any(m in message for m in _GEMINI_NO_SYSTEM_PROMPT_MARKERS):
+                    raise
+                # Some models (e.g. Gemma and some previews) reject system
+                # instructions; resend them as part of the user message.
+                self._no_system_prompt_models.add(request.model)
+                inline_system = True
+                resp = call(inline_system)
         except Exception as exc:
             raise _translate_gemini_error(exc, self.spec.label)
         feedback = getattr(resp, "prompt_feedback", None)
@@ -738,6 +822,8 @@ class GeminiProvider(BaseProvider):
                 "max_output_tokens": request.max_output_tokens,
                 "response_mime_type": "application/json",
                 "thinking_level": request.effort or None,
+                "system_prompt_in_user_message": inline_system,
+                "api_version": _GEMINI_API_VERSION,
                 "temperature": None,
             },
         )

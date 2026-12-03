@@ -71,7 +71,11 @@ You can type the API key into the dialog, or leave it blank to use the environme
 
 **Anthropic workspace ID:** Anthropic API keys created inside a workspace work as they are. A key created at the organization level is not tied to a workspace, and Anthropic rejects its requests with "This API key is not scoped to a workspace". Enter the workspace ID (shown in the Claude Console under **Workspaces**) in the **Workspace ID** field, or set ``ANTHROPIC_WORKSPACE_ID``. Using a key created inside a workspace avoids the need for it.
 
-**Temporary errors:** Rate limits, overloaded servers (for example HTTP 503 "high demand"), and timeouts are retried automatically, first by the provider package and then up to four attempts per cluster with increasing delays. Errors that will not go away on retry (an invalid key, an unknown model, an unsupported effort level) fail immediately.
+**Temporary errors:** Rate limits, overloaded servers (for example HTTP 503 "high demand"), and timeouts are retried automatically, first by the provider package and then up to four attempts per cluster with increasing delays. When the provider says how long to wait (for example a 429 asking for 23 seconds), OpenIMC waits at least that long, up to two minutes. Errors that will not go away on retry (an invalid key, an unknown model, an unsupported effort level) fail immediately.
+
+**Parallel requests:** By default 4 clusters are sent at once. Free-tier keys often have small per-minute token limits (each cluster uses a few thousand input tokens), so lower **Parallel requests** to 1 or 2 if most clusters fail with rate-limit errors.
+
+**Gemini models without system prompts:** Some Gemini-API models (for example Gemma and some previews) reject a separate system prompt ("Developer instruction is not enabled"). OpenIMC then resends the instructions at the start of the user message, and records ``system_prompt_in_user_message: true`` in ``request_settings``. OpenIMC uses the Gemini API's ``v1beta`` version, which lists more models than ``v1``.
 
 **Choosing a model:**
 
@@ -112,17 +116,18 @@ The LLM receives several inputs to generate phenotype suggestions:
 
 For each cluster, the following statistics are computed:
 
-- **Top-K Positive Markers**: Markers with highest expression in the cluster
-  - Z-score (across clusters)
-  - Log fold-change (vs. other clusters)
-  - AUROC (area under ROC curve)
-  - Mean expression
-  - Percent positive cells
-  - Within-cluster distribution (min, mean, median, max)
-  - Range across clusters
+- **Top-K Positive Markers** (``top_up``): features whose cluster mean is above the average of all cluster means, ranked by ``z_across_clusters``
+  - ``z_across_clusters``: the cluster's mean standardised against the other clusters' means. With *n* clusters it cannot exceed about √n, so use it for ranking rather than as an effect size
+  - ``effect_size_d``: cell-level standardised mean difference (Cohen's *d*) between this cluster's cells and all other cells
+  - ``logFC``: log2 ratio of cluster means (unreliable when values are centred by scaling)
+  - ``auroc``: how well the feature separates this cluster's cells from all others
+  - ``mean``: the cluster mean
+  - ``pct_above_zero``, ``pct_above_mean`` or ``pct_above_median``: the fraction of the cluster's cells above 0, which is the all-cell mean or median when values are scaled (see `Value Scale`_). This is not a calibrated marker-positivity call
+  - Within-cluster distribution (min, mean, median, max) and range across clusters
 
-- **Top-K Negative Markers**: Markers with lowest expression in the cluster
-  - Same statistics as positive markers
+- **Top-K Negative Markers** (``top_down``): features below the average of cluster means, ranked from lowest; the same statistics except ``mean``
+
+A list can hold fewer than K features when fewer features lie on that side of the average.
 
 **2. Feature Mode:**
 
@@ -167,13 +172,15 @@ Controls the level of detail in suggestions:
   - Can specify subtypes when confidence is high (>50%)
   - Better for exploratory analysis or uncertain datasets
 
+.. _Value Scale:
+
 **5. Value Scale:**
 
 The statistics are computed from the same matrix used for clustering, so they include any per-feature scaling chosen in the clustering dialog. The prompt tells the model which scale it is reading, using both your feature-extraction transform (arcsinh or none) and the clustering scaling:
 
-- **None (no scaling)**: values are the extracted intensities. ``pct_pos`` is the fraction of cells with a value above 0.
-- **Z-score**: 0 is the mean of all cells and units are standard deviations. ``pct_pos`` is the fraction of cells above the all-cell mean, *not* marker positivity, and ``logFC`` is unreliable on centred values, so the model is told to rely on ``z`` and ``auroc``.
-- **MAD**: as for z-score, but centred on the median.
+- **None (no scaling)**: values are the extracted intensities, and the fraction field is ``pct_above_zero``.
+- **Z-score**: 0 is the mean of all cells and units are standard deviations. The fraction field is ``pct_above_mean``, and ``logFC`` is unreliable on centred values, so the model is told to rely on ``effect_size_d`` and ``auroc``.
+- **MAD**: as for z-score, but centred on the median; the fraction field is ``pct_above_median``.
 
 If the transform or the scaling is not known (for example when features or clusters were loaded from a file), the prompt says so rather than assuming raw values. The description sent is recorded as ``value_semantics`` in the provenance.
 
@@ -241,6 +248,7 @@ Each cluster's result includes a ``provenance`` object, so annotations can be re
 .. code-block:: json
 
    "provenance": {
+     "run_id": "3f9c2a7d41b0",
      "timestamp_utc": "2026-11-30T18:02:11+00:00",
      "openimc_version": "1.2.0",
      "openimc_git_commit": null,
@@ -263,10 +271,13 @@ Each cluster's result includes a ``provenance`` object, so annotations can be re
      "normalization": "arcsinh",
      "clustering_scaling": "zscore",
      "value_semantics": "Values are arcsinh-transformed intensities, then z-score scaled ...",
-     "clustering": {"method": "leiden", "scaling_method": "zscore", "resolution_parameter": 1.0,
-                    "n_neighbors": 15, "seed": 42, "clustering_columns": ["CD3_mean", "..."], "...": "..."},
+     "clustering": {"method": "leiden", "n_clusters_found": 6, "scaling_method": "zscore",
+                    "resolution_parameter": 1.0, "n_neighbors": 15, "use_jaccard": false, "seed": 42,
+                    "feature_set": "original", "feature_table": "features.csv",
+                    "clustering_columns": ["CD3_mean", "..."], "...": "..."},
      "anthropic_workspace_id": null,
      "max_output_tokens_requested": 16000,
+     "parallel_requests": 4,
      "attempts": 1,
      "json_repair_retry": false,
      "model_reported": "claude-opus-5-5",
@@ -283,13 +294,16 @@ Each cluster's result includes a ``provenance`` object, so annotations can be re
 Other fields:
 
 - ``openimc_git_commit``: the commit of a source checkout (with ``-dirty`` if it has local edits); ``null`` for installed releases, where ``openimc_version`` identifies the build.
-- ``clustering``: the settings of the clustering run whose clusters were annotated (method, scaling, PCA, number of clusters or resolution, neighbours, seed, source files and the columns clustered). ``null`` when the clusters were loaded rather than computed in this session.
+- ``run_id``: identifies one click of **Run Suggestion**. All clusters from one run share it.
+- ``clustering``: the settings of the clustering run whose clusters were annotated: method, scaling, PCA, the requested number of clusters (k-means and hierarchical only) or resolution, neighbours, Jaccard weighting, seed, ``n_clusters_found``, the feature set (``original`` or ``batch_corrected``), ``feature_table`` (the loaded feature file, extraction output or saved state), source files, and the columns clustered. ``null`` when the clusters were loaded rather than computed in this session.
 - ``request_settings``: the generation settings actually sent, including the output token limit, effort or thinking settings, and ``temperature`` (always ``null``: OpenIMC does not set one, so the provider default applies).
 - ``json_repair_retry``: ``true`` when the first reply was not valid JSON and OpenIMC asked again. The repeated request's system prompt is then stored in ``system_prompt_sent`` and the first reply in ``raw_response_text_before_repair``.
 - ``attempts``: requests made, including retries after temporary errors.
 - ``raw_response_text``: the model's reply exactly as received.
 
-**Failed clusters** are exported too, with ``"status": "failed"``, the ``error`` message, and the same ``provenance`` (plus ``error_category``), so a run in which every cluster failed can still be documented. Failed clusters are not cached or applied. Results produced by OpenIMC versions before provider support have no ``provenance`` object.
+**Failed clusters** are exported too, with ``"status": "failed"``, the ``error`` message, and the same ``provenance`` (plus ``error_category``), so a run in which every cluster failed can still be documented. Failed clusters are not cached or applied.
+
+**Results from different runs:** each run replaces the earlier result for every cluster it covers, including when the cluster fails, so a stale result from another model is never shown next to new ones. Cached results can still come from different runs (for example after annotating different cluster subsets). In that case **Export LLM Results** warns before exporting, and closing the dialog does not apply names automatically; click **Apply Names** to apply them deliberately. Results produced by OpenIMC versions before provider support have no ``provenance`` object.
 
 Fine vs. Broad Mode
 -------------------
@@ -370,6 +384,7 @@ Using LLM-Based Phenotyping in the GUI
    - **Feature mode**: Choose "Markers only", "Morphometrics only", or "Both"
    - **Top-K intensity**: Number of top markers to include (default: 5)
    - **Top-K morphometric**: Number of top morphometric features (default: 5, only if "Both" mode)
+   - **Parallel requests**: Clusters sent at once (default: 4; lower it for free-tier keys)
 
 5. **Run Suggestions**:
    - Click **"Run Suggestion"** button

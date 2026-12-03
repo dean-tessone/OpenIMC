@@ -70,9 +70,11 @@ Errors
 Every provider raises :class:`~openimc.llm.LLMProviderError`. Its ``category``
 is one of ``auth``, ``rate_limit``, ``connection``, ``model``, ``refusal``,
 ``incomplete``, ``dependency`` or ``other``, and ``retryable`` marks transient
-failures. Gemini requests are retried by the ``google-genai`` client on HTTP
-408, 429, 500, 502, 503 and 504; the OpenAI and Anthropic packages retry
-temporary errors by default.
+failures. ``retry_after`` holds the delay the provider asked for, in seconds,
+when it gave one (``Retry-After`` headers, or Gemini's ``RetryInfo``). Gemini
+requests are retried by the ``google-genai`` client on HTTP 408, 500, 502, 503
+and 504; 429 is left to the caller so that ``retry_after`` can be honoured. The
+OpenAI and Anthropic packages retry temporary errors by default.
 
 Reference
 ---------

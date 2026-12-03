@@ -329,9 +329,13 @@ def test_anthropic_workspace_id_is_sent_as_header(monkeypatch):
 def test_gemini_client_retries_temporary_http_errors():
     pytest.importorskip("google.genai")
     provider = create_provider("gemini", api_key="test")
-    retry = provider._get_client()._api_client._http_options.retry_options
+    options = provider._get_client()._api_client._http_options
+    retry = options.retry_options
     assert retry is not None and retry.attempts > 1
-    assert 503 in retry.http_status_codes and 429 in retry.http_status_codes
+    assert 503 in retry.http_status_codes
+    # 429 is retried by the dialog, which honours the server's retryDelay.
+    assert 429 not in retry.http_status_codes
+    assert options.api_version == "v1beta"
 
 
 def test_openai_compatible_reads_key_from_environment(monkeypatch):
@@ -389,6 +393,26 @@ def test_dialog_retries_rate_limits_and_server_errors(suggestion_dialog, monkeyp
     assert obj["provenance"]["attempts"] == 3
 
 
+def test_dialog_waits_as_long_as_the_server_asks(suggestion_dialog, monkeypatch):
+    import time
+
+    waits = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise LLMProviderError("429", "rate_limit", retryable=True, retry_after=23.0)
+        return SimpleNamespace(text='{"phenotype_guesses": [{"name": "B", "confidence": 1}]}',
+                               model_reported="m", response_id="r", stop_reason="STOP",
+                               usage={}, request_settings={})
+
+    suggestion_dialog._process_single_cluster(
+        "1", SimpleNamespace(generate=generate), {}, 5, "IMC", "m", "", _provenance())
+    assert waits and waits[0] >= 23.0
+
+
 def test_failed_clusters_keep_error_and_provenance_for_export(suggestion_dialog, monkeypatch, tmp_path):
     import json
 
@@ -443,3 +467,113 @@ def test_dialog_records_clustering_scaling_and_workspace(suggestion_dialog):
     assert dialog._saved_prefs["anthropic_workspace_id"] == "wrkspc_9"
     _select_provider(dialog, "openai")
     assert not dialog.workspace_id_edit.isVisible()
+
+
+
+# --------------------------------------------------------------------------- #
+# Second round of issue #10 feedback
+# --------------------------------------------------------------------------- #
+
+
+def test_retry_delay_is_read_from_provider_errors():
+    from openimc.llm.providers import _parse_duration, _retry_after_from_gemini, _retry_after_from_headers
+
+    assert _parse_duration("23s") == 23.0
+    assert _parse_duration("1500ms") == 1.5
+    assert _parse_duration("oops") is None
+    gemini_error = SimpleNamespace(details={"error": {"details": [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure"},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "23.4s"},
+    ]}})
+    assert _retry_after_from_gemini(gemini_error) == pytest.approx(23.4)
+    http_error = SimpleNamespace(response=SimpleNamespace(headers={"retry-after": "7"}))
+    assert _retry_after_from_headers(http_error) == 7.0
+
+
+def test_gemini_resends_system_prompt_inline_when_model_rejects_it():
+    pytest.importorskip("google.genai")
+    provider = create_provider("gemini", api_key="test")
+    calls = []
+    ok = SimpleNamespace(text="{}", candidates=[SimpleNamespace(finish_reason="STOP")], prompt_feedback=None,
+                         model_version="m", response_id="r", usage_metadata=None)
+
+    def generate_content(**kwargs):
+        calls.append(kwargs)
+        if kwargs["config"].system_instruction is not None:
+            raise RuntimeError("400 INVALID_ARGUMENT. Developer instruction is not enabled for models/x")
+        return ok
+
+    provider._client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    out = provider.generate(LLMRequest(model="x", system_prompt="SYS", user_prompt="USER"))
+    assert len(calls) == 2
+    assert calls[1]["contents"].startswith("SYS") and "USER" in calls[1]["contents"]
+    assert out.request_settings["system_prompt_in_user_message"] is True
+
+    provider.generate(LLMRequest(model="x", system_prompt="SYS", user_prompt="USER"))
+    assert len(calls) == 3  # remembered: no failing first attempt
+
+
+def test_failure_replaces_earlier_result_and_export_warns_on_mixed_runs(suggestion_dialog, monkeypatch, tmp_path):
+    import json
+
+    from PyQt5 import QtWidgets
+
+    dialog = suggestion_dialog
+    dialog._suggestions = {1: {"phenotype_guesses": [], "provenance": {"run_id": "old"}}}
+    dialog._cache_dict[1] = dialog._suggestions[1]
+    dialog._remove_from_cache(1)
+    assert 1 not in dialog._cache_dict
+
+    dialog._suggestions = {
+        1: {"phenotype_guesses": [], "provenance": {"run_id": "a"}},
+        2: {"phenotype_guesses": [], "provenance": {"run_id": "b"}},
+    }
+    out = tmp_path / "mixed.json"
+    asked = []
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out), ""))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a, **k: None)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question",
+                        lambda *a, **k: asked.append(a) or QtWidgets.QMessageBox.No)
+    dialog._export_llm_results()
+    assert asked and not out.exists()
+
+    # Mixed runs are never applied silently on close.
+    applied = []
+    dialog._apply_callback = lambda *a: applied.append(a)
+    dialog.close()
+    assert not applied
+
+
+def test_stats_respect_sign_and_name_pct_by_scaling(suggestion_dialog):
+    import pandas as pd
+
+    dialog = suggestion_dialog
+    df = pd.DataFrame({
+        "cluster": [1, 1, 2, 2, 3, 3],
+        "CD3_mean": [2.0, 2.2, -1.0, -1.1, -1.0, -1.1],
+        "CD20_mean": [-1.0, -1.2, 2.0, 2.1, -1.0, -0.9],
+        "area": [1.0, 1.1, 0.0, 0.1, -1.0, -1.1],
+        "solidity": [0.5, 0.4, 0.5, 0.6, 0.5, 0.5],
+    })
+    stats = dialog._compute_stats(df, mode="Both", k_int=5, k_morpho=1, pct_field="pct_above_mean")
+    up = stats[1]["top_up"]
+    down = stats[1]["top_down"]
+    assert all(m["z_across_clusters"] > 0 for m in up)
+    assert all(m["z_across_clusters"] < 0 for m in down)
+    assert "CD3_mean" in [m["feature_column"] for m in up]
+    assert "CD3_mean" not in [m["feature_column"] for m in down]
+    assert "pct_above_mean" in up[0] and "pct_pos" not in up[0] and "z" not in up[0]
+    assert up[0]["effect_size_d"] is not None
+    # Top-K morphometric is honoured separately from Top-K intensity.
+    assert len([m for m in up if m["feature_column"] in ("area", "solidity")]) <= 1
+
+
+def test_pct_field_name_matches_scaling():
+    from openimc.ui.dialogs.clustering import _describe_value_scale, _pct_field_name
+
+    assert _pct_field_name("zscore") == "pct_above_mean"
+    assert _pct_field_name("mad") == "pct_above_median"
+    assert _pct_field_name("none") == "pct_above_zero"
+    assert _pct_field_name(None) == "pct_above_zero"
+    assert "pct_above_mean" in _describe_value_scale("zscore", "arcsinh")
+    assert "z_across_clusters" in _describe_value_scale("none", "none")

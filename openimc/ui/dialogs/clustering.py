@@ -1902,7 +1902,13 @@ class CellClusteringDialog(QtWidgets.QDialog):
                 "pca_input_feature_count": pca_metadata.get("pca_input_feature_count", len(features_used_for_clustering)),
                 "n_cells": int(len(self.clustered_data)) if self.clustered_data is not None else 0,
                 "source_files": self._get_source_files_for_logging(),
+                "feature_set": self.get_active_feature_set_key(),
+                "feature_table": getattr(self.parent(), 'feature_table_source', None) if self.parent() is not None else None,
             }
+            if cluster_method not in ("kmeans", "hierarchical"):
+                # n_clusters is only an input for k-means and hierarchical
+                # clustering; other methods report n_clusters_found.
+                params.pop("n_clusters", None)
             
             if cluster_method == "leiden":
                 if self.resolution_radio.isChecked():
@@ -1912,10 +1918,12 @@ class CellClusteringDialog(QtWidgets.QDialog):
                 params["seed"] = self.seed_spinbox.value()
                 params["n_neighbors"] = self.n_neighbors_spinbox.value()
                 params["distance_metric"] = self.leiden_metric_combo.currentText()
+                params["use_jaccard"] = self.jaccard_checkbox.isChecked()
             elif cluster_method == "louvain":
                 params["seed"] = self.seed_spinbox.value()
                 params["n_neighbors"] = self.n_neighbors_spinbox.value()
                 params["distance_metric"] = self.leiden_metric_combo.currentText()
+                params["use_jaccard"] = self.jaccard_checkbox.isChecked()
             elif cluster_method == "hdbscan":
                 params["min_cluster_size"] = self.min_cluster_size_spinbox.value()
                 params["min_samples"] = self.min_samples_spinbox.value()
@@ -11320,6 +11328,18 @@ _PHENOTYPE_OUTPUT_SCHEMA = {
 }
 # Keeps model-listing threads alive if the dialog closes while they run.
 _ACTIVE_LLM_THREADS = set()
+_LLM_MAX_RETRY_WAIT_SECONDS = 120.0
+_LLM_DEFAULT_PARALLEL_REQUESTS = 4
+
+
+def _result_run_id(result):
+    prov = result.get('provenance') if isinstance(result, dict) else None
+    return prov.get('run_id') if isinstance(prov, dict) else None
+
+
+def _distinct_run_ids(results) -> set:
+    """Run IDs of a set of results (None for results without provenance)."""
+    return {_result_run_id(r) for r in results}
 
 
 def _parse_json_object(text: str):
@@ -11401,6 +11421,22 @@ _SCALING_LABELS = {
 }
 
 
+def _pct_field_name(clustering_scaling) -> str:
+    """Name of the "fraction of cells above the centre" statistic, chosen so
+    it cannot be read as marker positivity."""
+    return {"zscore": "pct_above_mean", "mad": "pct_above_median"}.get(clustering_scaling, "pct_above_zero")
+
+
+# Shared description of the statistics fields sent for each feature.
+_STATS_FIELD_NOTE = (
+    "z_across_clusters standardises this cluster's mean against the other clusters' means "
+    "(bounded by about sqrt(number of clusters)); effect_size_d is the cell-level "
+    "standardised mean difference versus all other cells; auroc separates this cluster's "
+    "cells from all others. top_up lists only features above the cluster average "
+    "(z_across_clusters > 0) and top_down only features below it."
+)
+
+
 def _describe_value_scale(clustering_scaling, extraction_method) -> str:
     """Plain-language description of the values sent to the model.
 
@@ -11409,36 +11445,40 @@ def _describe_value_scale(clustering_scaling, extraction_method) -> str:
     """
     if extraction_method == "arcsinh":
         base = "arcsinh-transformed intensities"
-    elif extraction_method in ("none", None, ""):
-        base = "intensities without arcsinh transformation" if extraction_method == "none" else (
-            "intensities (whether they were arcsinh-transformed is not recorded)"
-        )
+    elif extraction_method == "none":
+        base = "intensities without arcsinh transformation"
+    elif extraction_method in (None, ""):
+        base = "intensities (whether they were arcsinh-transformed is not recorded)"
     else:
         base = f"intensities transformed with '{extraction_method}'"
+    pct = _pct_field_name(clustering_scaling)
     if clustering_scaling == "zscore":
-        return (
+        text = (
             f"Values are {base}, then z-score scaled per feature across all cells "
             "(0 = mean of all cells; units are standard deviations). Higher = more expression. "
-            "pct_pos is the fraction of cells above the all-cell mean, not marker positivity. "
-            "logFC compares scaled means and is unreliable; prefer z and auroc."
+            f"{pct} is the fraction of cells above the all-cell mean, not marker positivity. "
+            "logFC compares scaled means and is unreliable; prefer effect_size_d and auroc."
         )
-    if clustering_scaling == "mad":
-        return (
+    elif clustering_scaling == "mad":
+        text = (
             f"Values are {base}, then scaled per feature by median and MAD across all cells "
             "(0 = median of all cells). Higher = more expression. "
-            "pct_pos is the fraction of cells above the all-cell median, not marker positivity. "
-            "logFC compares scaled means and is unreliable; prefer z and auroc."
+            f"{pct} is the fraction of cells above the all-cell median, not marker positivity. "
+            "logFC compares scaled means and is unreliable; prefer effect_size_d and auroc."
         )
-    if clustering_scaling == "none":
-        return (
+    elif clustering_scaling == "none":
+        text = (
             f"Values are {base}, not rescaled. Higher = more expression. "
-            "pct_pos is the fraction of cells with a value above 0."
+            f"{pct} is the fraction of cells with a value above 0, which is not a calibrated "
+            "positivity threshold."
         )
-    return (
-        f"Values are {base}; any per-feature scaling applied before clustering is not recorded. "
-        "Higher = more expression. pct_pos is the fraction of cells with a value above 0, "
-        "which may not mean marker positivity."
-    )
+    else:
+        text = (
+            f"Values are {base}; any per-feature scaling applied before clustering is not recorded. "
+            f"Higher = more expression. {pct} is the fraction of cells with a value above 0, "
+            "which may not mean marker positivity."
+        )
+    return text + " " + _STATS_FIELD_NOTE
 
 
 def _json_safe(value):
@@ -11454,12 +11494,15 @@ def _build_llm_run_provenance(*, provider_key: str, base_url: str, model_request
                               context_entered: str, context_sent: str, normalization,
                               clustering_scaling=None, value_semantics: str = "",
                               clustering=None, workspace_id: str = "",
-                              max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS) -> dict:
+                              max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+                              parallel_requests=None) -> dict:
     """Settings that produced an LLM phenotype suggestion, for methods reporting."""
+    import uuid
     from datetime import datetime, timezone
 
     spec = LLM_PROVIDERS[provider_key]
     return {
+        "run_id": uuid.uuid4().hex[:12],
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "openimc_version": _openimc_version(),
         "openimc_git_commit": _openimc_git_commit(),
@@ -11483,6 +11526,7 @@ def _build_llm_run_provenance(*, provider_key: str, base_url: str, model_request
         "clustering": _json_safe(clustering) if clustering else None,
         "anthropic_workspace_id": workspace_id or None,
         "max_output_tokens_requested": max_output_tokens,
+        "parallel_requests": parallel_requests,
     }
 
 
@@ -11665,6 +11709,15 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
         kmorph_layout.addWidget(self.k_morpho_spin)
         form.addRow("Top-K morphometric:", self._k_morpho_row)
 
+        self.parallel_spin = QtWidgets.QSpinBox()
+        self.parallel_spin.setRange(1, 10)
+        self.parallel_spin.setValue(_LLM_DEFAULT_PARALLEL_REQUESTS)
+        self.parallel_spin.setToolTip(
+            "How many clusters are sent to the provider at once. Lower this for "
+            "free-tier keys with small per-minute token limits."
+        )
+        form.addRow("Parallel requests:", self.parallel_spin)
+
         # Default visibility
         def _update_feature_mode():
             mode = self.feature_mode_combo.currentText()
@@ -11741,8 +11794,10 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
             self._save_results_to_cache(self._suggestions)
         
         # Automatically apply suggestions when closing if they exist
-        # This ensures annotations persist even if user doesn't click "Apply Names"
-        if self._suggestions:
+        # This ensures annotations persist even if user doesn't click "Apply Names".
+        # Skipped when the results come from different runs, so names from
+        # different models or settings are never applied together silently.
+        if self._suggestions and len(_distinct_run_ids(self._suggestions.values())) <= 1:
             display_name_map = {}
             backend_name_map = {}
             # Prefer user-selected guess when available, otherwise use first suggestion
@@ -12045,6 +12100,13 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 self._parent_dialog.llm_phenotype_cache = {}
             self._parent_dialog.llm_phenotype_cache.update(cache_update)
     
+    def _remove_from_cache(self, cid_int: int):
+        """Drop a cluster's cached result (e.g. after a later run failed)."""
+        for cache in (self._cache_dict, getattr(self._parent_dialog, 'llm_phenotype_cache', None)):
+            if isinstance(cache, dict):
+                for key in (cid_int, str(cid_int)):
+                    cache.pop(key, None)
+
     def _check_and_display_cached_results(self):
         """Check if we have cached results for the current cluster set and display them."""
         # Ensure _cache_dict is properly initialized
@@ -12152,6 +12214,20 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
             export_result = result.copy()
             export_result['cluster_id'] = str(cid_int)
             export_data[str(cid_int)] = export_result
+
+        run_ids = _distinct_run_ids(export_data.values())
+        if len(run_ids) > 1:
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "Results From Different Runs",
+                f"These results come from {len(run_ids)} different runs, which may have used "
+                "different providers, models or settings (see each cluster's provenance). "
+                "Re-run all clusters for a consistent set.\n\nExport anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No,
+            )
+            if answer != QtWidgets.QMessageBox.Yes:
+                return
         
         # Open file dialog to select save location
         file_path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -12246,7 +12322,12 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 # Temporary failures (rate limits, overloaded servers, timeouts)
                 # are retried with exponential backoff and jitter.
                 if e.retryable and attempt < max_attempts - 1:
-                    time.sleep(retry_delay * (2 ** attempt) * (0.75 + random.random() * 0.5))
+                    wait = retry_delay * (2 ** attempt) * (0.75 + random.random() * 0.5)
+                    if e.retry_after is not None:
+                        # Honour the delay the provider asked for (e.g. a
+                        # free-tier per-minute token limit), plus a little slack.
+                        wait = max(wait, e.retry_after + 1.0)
+                    time.sleep(min(wait, _LLM_MAX_RETRY_WAIT_SECONDS))
                     continue
                 return failed(str(e), e.category)
             except Exception as e:
@@ -12329,12 +12410,16 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 value_semantics=_describe_value_scale(clustering_scaling, normalization_method),
                 clustering=self._clustering_provenance(),
                 workspace_id=self._workspace_id(),
+                parallel_requests=self.parallel_spin.value(),
             )
             
             # Use k_int as the K parameter for consistency
             self.progress.setFormat("Computing cluster statistics...")
             QtWidgets.QApplication.processEvents()
-            stats_per_cluster = self._compute_stats(self._parent_dialog.clustered_data, K=k_int, mode=mode, k_int=k_int, k_morpho=k_morpho)
+            stats_per_cluster = self._compute_stats(
+                self._parent_dialog.clustered_data, mode=mode, k_int=k_int, k_morpho=k_morpho,
+                pct_field=_pct_field_name(clustering_scaling),
+            )
             
             total = max(1, len(self._cluster_ids))
             self.progress.setRange(0, total)
@@ -12343,7 +12428,7 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
             QtWidgets.QApplication.processEvents()
             
             # Use ThreadPoolExecutor for parallel API calls (up to 10 concurrent requests)
-            max_workers = min(10, len(self._cluster_ids))
+            max_workers = max(1, min(self.parallel_spin.value(), len(self._cluster_ids)))
             results = {}
             completed_count = 0
             
@@ -12396,7 +12481,11 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                             self._failures.pop(cid_int, None)
                         elif obj is not None and 'error' in obj:
                             # Kept for export; shown to the user after processing.
+                            # A failure replaces any earlier result for this
+                            # cluster so exports and names never mix runs.
                             self._failures[cid_int] = obj
+                            self._suggestions.pop(cid_int, None)
+                            self._remove_from_cache(cid_int)
             
             # Track errors for user notification
             errors = []
@@ -12411,8 +12500,8 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 # Cache the results immediately (using integer keys consistently)
                 # This ensures cache persists even if dialog is closed without clicking "Apply Names"
                 self._save_results_to_cache(results)
-                self._render_choices(results)
-                self.apply_btn.setEnabled(True)
+            self._render_choices(results)
+            self.apply_btn.setEnabled(bool(results))
             if results or self._failures:
                 self.export_btn.setEnabled(True)
                 self.export_btn.show()
@@ -12493,7 +12582,8 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                 return dst
         return name
 
-    def _compute_stats(self, clustered_df: pd.DataFrame, K: int=None, mode: str="Both", k_int: int=5, k_morpho: int=5):
+    def _compute_stats(self, clustered_df: pd.DataFrame, K: int=None, mode: str="Both", k_int: int=5, k_morpho: int=5,
+                       pct_field: str = "pct_above_zero"):
         # Use K as default for k_int and k_morpho if not provided
         if K is not None:
             k_int = K
@@ -12565,14 +12655,26 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                         auroc[f] = np.nan
             else:
                 auroc[:] = np.nan
-            # pct_pos at threshold tau (0 by default on normalized scale)
+            # Fraction of cells above 0 (the all-cell mean/median when scaled)
             tau = 0.0
             out_cluster = clustered_df[clustered_df['cluster'] != cid]
             pct_pos_in = (in_cluster[work_cols] > tau).sum(axis=0) / max(1, len(in_cluster))
-            pct_pos_out = (out_cluster[work_cols] > tau).sum(axis=0) / max(1, len(out_cluster))
+            # Cell-level effect size: standardised mean difference (Cohen's d)
+            # of this cluster's cells versus all other cells.
+            n_in, n_out = len(in_cluster), len(out_cluster)
+            out_mean = out_cluster[work_cols].mean(axis=0)
+            if n_in > 1 and n_out > 1:
+                pooled_var = (
+                    (n_in - 1) * in_cluster[work_cols].var(axis=0)
+                    + (n_out - 1) * out_cluster[work_cols].var(axis=0)
+                ) / (n_in + n_out - 2)
+                effect_d = (in_mean - out_mean) / np.sqrt(pooled_var.replace(0, np.nan))
+            else:
+                effect_d = pd.Series(np.nan, index=work_cols)
 
-            # Ranking: by z-score only (descending)
-            ranked = z.sort_values(ascending=False).index.tolist()
+            # Ranking: by z across clusters. Up markers must be above the
+            # cluster average and down markers below it.
+            ranked = z[z > 0].sort_values(ascending=False).index.tolist()
             # Select counts based on mode
             if mode == 'Both':
                 # Split selection across intensity and morpho
@@ -12591,9 +12693,10 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     'marker': base,
                     'auroc': None if pd.isna(auroc[f]) else float(auroc[f]),
                     'logFC': None if pd.isna(logfc[f]) else float(logfc[f]),
-                    'z': None if pd.isna(z[f]) else float(z[f]),
+                    'z_across_clusters': None if pd.isna(z[f]) else float(z[f]),
+                    'effect_size_d': None if pd.isna(effect_d[f]) else float(effect_d[f]),
                     'mean': None if pd.isna(this_mean[f]) else float(this_mean[f]),
-                    'pct_pos': None if pd.isna(pct_pos_in[f]) else float(pct_pos_in[f]),
+                    pct_field: None if pd.isna(pct_pos_in[f]) else float(pct_pos_in[f]),
                     'within_min': None if pd.isna(in_min[f]) else float(in_min[f]),
                     'within_mean': None if pd.isna(in_mean[f]) else float(in_mean[f]),
                     'within_median': None if pd.isna(in_median[f]) else float(in_median[f]),
@@ -12601,7 +12704,7 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     'range_across_clusters': None if pd.isna(across_range[f]) else float(across_range[f])
                 })
             # Down markers: lowest z-scores — take bottom K as requested
-            down_ranked = z.sort_values(ascending=True).index.tolist()
+            down_ranked = z[z < 0].sort_values(ascending=True).index.tolist()
             if mode == 'Both':
                 down_int = [f for f in down_ranked if f in intensity_cols][:k_int]
                 down_morpho = [f for f in down_ranked if f in morpho_cols][:k_morpho]
@@ -12618,7 +12721,9 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     'marker': base,
                     'auroc': None if pd.isna(auroc[f]) else float(auroc[f]),
                     'logFC': None if pd.isna(logfc[f]) else float(logfc[f]),
-                    'z': None if pd.isna(z[f]) else float(z[f]),
+                    'z_across_clusters': None if pd.isna(z[f]) else float(z[f]),
+                    'effect_size_d': None if pd.isna(effect_d[f]) else float(effect_d[f]),
+                    pct_field: None if pd.isna(pct_pos_in[f]) else float(pct_pos_in[f]),
                     'within_min': None if pd.isna(in_min[f]) else float(in_min[f]),
                     'within_mean': None if pd.isna(in_mean[f]) else float(in_mean[f]),
                     'within_median': None if pd.isna(in_median[f]) else float(in_median[f]),
