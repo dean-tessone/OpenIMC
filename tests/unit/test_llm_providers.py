@@ -514,7 +514,6 @@ def test_gemini_resends_system_prompt_inline_when_model_rejects_it():
 
 
 def test_failure_replaces_earlier_result_and_export_warns_on_mixed_runs(suggestion_dialog, monkeypatch, tmp_path):
-    import json
 
     from PyQt5 import QtWidgets
 
@@ -577,3 +576,35 @@ def test_pct_field_name_matches_scaling():
     assert _pct_field_name(None) == "pct_above_zero"
     assert "pct_above_mean" in _describe_value_scale("zscore", "arcsinh")
     assert "z_across_clusters" in _describe_value_scale("none", "none")
+
+
+def test_run_end_to_end_replaces_stale_results(suggestion_dialog, monkeypatch):
+    from PyQt5 import QtWidgets
+
+    dialog = suggestion_dialog
+    warnings = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *a, **k: warnings.append(a))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "critical", lambda *a, **k: warnings.append(a))
+    _select_provider(dialog, "openai")
+    dialog.api_key_edit.setText("sk-test")
+    dialog.model_combo.setEditText("m-1")
+    dialog.parallel_spin.setValue(2)
+
+    def generate(request):
+        if '"cluster_id": "2"' in request.user_prompt:
+            raise LLMProviderError("model not available", "model")
+        return SimpleNamespace(text='{"phenotype_guesses": [{"name": "T cell", "confidence": 1}]}',
+                               model_reported="m-1", response_id="r", stop_reason="completed",
+                               usage={}, request_settings={})
+
+    monkeypatch.setattr(dialog, "_get_provider", lambda: SimpleNamespace(key="openai", generate=generate))
+    # A stale success for cluster 2 from an earlier run must not survive.
+    dialog._suggestions[2] = {"phenotype_guesses": [{"name": "Old"}], "provenance": {"run_id": "old"}}
+    dialog._run()
+
+    assert set(dialog._suggestions) == {1}
+    assert set(dialog._failures) == {2}
+    assert dialog._suggestions[1]["provenance"]["parallel_requests"] == 2
+    assert dialog._suggestions[1]["provenance"]["run_id"] == dialog._failures[2]["provenance"]["run_id"]
+    assert any("cluster(s) failed" in str(w) for w in warnings)
+    assert dialog.export_btn.isEnabled()

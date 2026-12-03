@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import os
 import pandas as pd
 import multiprocessing as mp
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -12444,11 +12444,20 @@ class PhenotypeSuggestionDialog(QtWidgets.QDialog):
                     future_to_cid[future] = cid
                 
                 # Collect results as they complete (maintain order by processing in submission order)
-                # Use as_completed to process results as soon as they're ready, but track order
+                # Process results as soon as they are ready, then reorder below
                 results_dict = {}  # Temporary storage for results
                 
-                # Process completed futures
-                for future in as_completed(future_to_cid):
+                # Process completed futures. Poll with a short timeout so the
+                # GUI keeps repainting while requests (and retry waits) run.
+                pending = set(future_to_cid)
+                done_queue = []
+                while pending or done_queue:
+                    if not done_queue:
+                        done, pending = wait_futures(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                        done_queue.extend(done)
+                        QtWidgets.QApplication.processEvents()
+                        continue
+                    future = done_queue.pop()
                     try:
                         cid_int, obj = future.result()
                         results_dict[cid_int] = obj

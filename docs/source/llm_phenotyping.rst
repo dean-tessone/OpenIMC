@@ -408,7 +408,7 @@ Using LLM-Based Phenotyping in the GUI
 
 **Caching:**
 
-- Results are automatically cached based on cluster IDs and settings
+- Results are cached by cluster ID (not by provider or settings; each result's ``provenance`` records what produced it)
 - If you re-run with the same clusters, cached results are displayed immediately
 - Cache persists until you close the clustering dialog
 - To refresh suggestions, re-run the analysis
